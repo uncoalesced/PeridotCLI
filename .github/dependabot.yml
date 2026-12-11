@@ -1,0 +1,7 @@
+# Cargo is intentionally excluded because Peridot CLI builds offline with zero crates.io dependencies.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
