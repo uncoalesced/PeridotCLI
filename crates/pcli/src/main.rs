@@ -1,0 +1,1102 @@
+// Engineered by uncoalesced
+//! `peridot` binary: interactive terminal UI (`peridot`), `setup`, `doctor`, `config`, `skills`, `exec`, `sessions`, `memory`.
+
+mod engine;
+mod home;
+mod setup;
+mod term_unix;
+mod theme;
+mod tui;
+
+use pjson::{obj, Value};
+use pmem::format::term_safe;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+peridot [options]              start interactive terminal UI (default)
+peridot setup [model|skills|profile]
+                               Hermes-style onboarding wizard (provider, API keys, skills, USER.md)
+peridot config                 show active .prdt config path and values
+peridot doctor                 verify .prdt layout, local engine, keys, and zero telemetry
+peridot skills [list | install <owner/repo | https://github.com/...>]
+peridot workspace [list | add <dir> | remove <dir>]
+peridot exec [options] <prompt | ->
+peridot sessions
+peridot memory [--help] [init|index|recall|focus|query|trace|record|ingest|build|compact|live|status|verify|export|import]
+
+  --provider P     llama-server | strata-poly | nim | anthropic | openai | gemini | a [providers.P] name
+  --model M        model id (defaults: claude-opus-5-5, gpt-6.2-astra, gemini-4-hydrogen, nvidia/nemotron-3.5-lightning-30b-a3b)
+  --base-url U     engine URL (local: http://127.0.0.1:PORT)
+  --mode M         read-only | workspace-write | yolo   (default workspace-write)
+  --plan           same as --mode read-only
+  --cd DIR         primary workspace root (default: current folder)
+  --add-dir DIR    attach additional workspace folder (repeatable; up to 32 folders)
+  --resume ID      continue session ID; ID@eN branches from entry eN
+  --max-turns N    default 20
+  --max-tokens N   default 16000
+  --json           print JSONL events instead of the final text (exec only)
+
+Cloud keys come from NVIDIA_API_KEY (or NIM_API_KEY), ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY (or a provider's env_key).
+Home: ~/.prdt (%USERPROFILE%\\.prdt on Windows, or PERIDOT_HOME). Config: <prdt_home>/config.toml (or PERIDOT_CLI_CONFIG):
+  [cloud]    enabled = true
+  [defaults] provider = \"...\"  model = \"...\"  base_url = \"...\"  mode = \"...\"  scratch_dir = \"...\"  data_dir = \"...\"
+  [engine]   bin = \"...\"  model = \"...\"  base_url = \"http://127.0.0.1:8080\"  ctx_size = 8192  ngl = 99
+  [ui]       theme = \"peridot\"   reduced_motion = false   blink = true
+  [workspace] folders = \"dir1;dir2\"  (attached multi-folder workspaces, up to 32)
+  [tools]    extra = true        (ls, find, plan)
+             protect_secrets = true  (.env, *.pem, id_rsa... need approval; grep skips them)
+  [agent]    agents_md = true    (AGENTS.md from the project root down)
+             skills = true       (skills/*/SKILL.md + <prdt_home>/skills)
+  [learning] write_approval = true (approve persona_memory and skill_manage writes)
+  [sessions] enabled = true      (JSONL files in <data_dir>/sessions)
+  [memory]   enabled = true      (default_budget = 1600, small_bypass_tokens = 6000)
+  [providers.NAME] kind = \"openai\"  base_url = \"https://...\"  env_key = \"MYPROXY_API_KEY\"  model = \"...\"
+Accessibility env vars: NO_COLOR=1 (or TERM=dumb), PERIDOT_NO_BLINK=1, REDUCE_MOTION=1.
+In exec, anything that needs approval is denied.";
+
+const MEMORY_USAGE: &str = "\
+peridot memory [--cd DIR] <subcommand> [options]
+
+Subcommands:
+  init [--write-agents-md] [--write-skill DIR]   Initialize .peridot/memory, index files & co-change graph
+  index [--dirty] [--json]                       Re-index repo symbols, edges, and BM25 index
+  recall [--path P] [--topic T] [--query Q] [--section S] [--budget N] [--json]
+                                                 Tier 0 router (no filters) or Tier 1 RRF recall
+  focus <path|symbol> [--budget N] [--json]      Recall indexed symbols & memory focused on target
+  query <text> [--budget N] [--json]             Search memory and indexed symbols via BM25 + RRF
+  trace <id> [--json]                            Show full fact or .pmd module by ID
+  record --title T --body B [--kind K] [--rationale R] [--anchor P]... [--supersedes ID]
+                                                 Append verified fact and update BM25 index
+  ingest <file | ->                              Import JSONL facts and update BM25 index
+  build                                          Re-index dirty files, mine sessions, update AGENTS.md
+  compact [--dry-run] [--json]                   Deduplicate facts, archive missing-anchor facts, prune edges
+  live [git-status|git-log|tree]                 Show live git/tree snapshot
+  status [--json]                                Show module and fact freshness summary
+  verify [--json]                                Verify freshness of all modules and facts
+  export [file | -]                              Export facts as JSONL
+  import <file | ->                              Import JSONL facts and update BM25 index";
+
+fn strip_unquoted_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, b) in line.as_bytes().iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if *b == b'\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if *b == b'"' {
+            in_quotes = !in_quotes;
+        } else if *b == b'#' && !in_quotes {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+fn unescape_toml_val(raw: &str) -> String {
+    let t = raw.trim();
+    let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return t.to_string();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Minimal `[section] key = value` reader; values may be quoted. Keys come back as "section.key".
+fn parse_config(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut section = String::new();
+    // Notepad and PowerShell 5 may save UTF-8 with a BOM.
+    for raw_line in text.trim_start_matches('\u{feff}').lines() {
+        let line = strip_unquoted_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(s) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = s.trim().to_string();
+        } else if let Some((k, v)) = line.split_once('=') {
+            out.insert(format!("{section}.{}", k.trim()), unescape_toml_val(v));
+        }
+    }
+    out
+}
+
+pub(crate) fn load_config() -> BTreeMap<String, String> {
+    std::fs::read_to_string(home::read_config_path())
+        .map(|t| parse_config(&t))
+        .unwrap_or_default()
+}
+
+pub(crate) struct ProviderSpec {
+    pub name: String,
+    pub kind: String,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub env_key: Option<String>,
+}
+
+pub(crate) fn resolve_provider_spec(
+    cfg: &BTreeMap<String, String>,
+    provider_arg: Option<String>,
+    model_arg: Option<String>,
+    base_url_arg: Option<String>,
+) -> ProviderSpec {
+    let get = |k: &str| cfg.get(k).cloned();
+    let name = provider_arg
+        .or_else(|| get("defaults.provider"))
+        .unwrap_or_else(|| "llama-server".into());
+    let named = |k: &str| get(&format!("providers.{name}.{k}"));
+    let (kind, env_key) = match named("kind") {
+        Some(kind) => (kind, named("env_key")),
+        None => (name.clone(), None),
+    };
+    let model = model_arg.or_else(|| named("model")).or_else(|| get("defaults.model"));
+    let base_url = base_url_arg
+        .or_else(|| named("base_url"))
+        .or_else(|| get("defaults.base_url"));
+    ProviderSpec {
+        name,
+        kind,
+        model,
+        base_url,
+        env_key,
+    }
+}
+
+pub(crate) fn configured_extra_dirs(cfg: &BTreeMap<String, String>) -> Vec<PathBuf> {
+    cfg.get("workspace.folders")
+        .map(|s| {
+            s.split(';')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) struct TuiOpts {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub mode: Option<String>,
+    pub cd: Option<String>,
+    pub extra_dirs: Vec<String>,
+    pub resume: Option<String>,
+    pub max_turns: usize,
+    pub max_tokens: i64,
+}
+
+impl Default for TuiOpts {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            model: None,
+            base_url: None,
+            mode: None,
+            cd: None,
+            extra_dirs: Vec::new(),
+            resume: None,
+            max_turns: 20,
+            max_tokens: llm::defaults::MAX_TOKENS,
+        }
+    }
+}
+
+fn parse_tui_opts(argv: &[String]) -> Result<TuiOpts, String> {
+    let mut o = TuiOpts::default();
+    let mut it = argv.iter();
+    while let Some(x) = it.next() {
+        let mut val = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
+        match x.as_str() {
+            "--provider" => o.provider = Some(val(x)?),
+            "--model" => o.model = Some(val(x)?),
+            "--base-url" => o.base_url = Some(val(x)?),
+            "--mode" => {
+                let m = val(x)?;
+                if o.mode.as_deref() == Some("read-only") && m != "read-only" {
+                    return Err("--plan means --mode read-only; drop the other --mode".into());
+                }
+                o.mode = Some(m);
+            }
+            "--cd" => o.cd = Some(val(x)?),
+            "--add-dir" => o.extra_dirs.push(val(x)?),
+            "--resume" => o.resume = Some(val(x)?),
+            "--plan" => {
+                if o.mode.as_deref().is_some_and(|m| m != "read-only") {
+                    return Err("--plan means --mode read-only; drop the other --mode".into());
+                }
+                o.mode = Some("read-only".into());
+            }
+            "--max-turns" => o.max_turns = val(x)?.parse().map_err(|_| "--max-turns needs a number")?,
+            "--max-tokens" => o.max_tokens = val(x)?.parse().map_err(|_| "--max-tokens needs a number")?,
+            s => return Err(format!("unknown option {s}")),
+        }
+    }
+    Ok(o)
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Args {
+    provider: Option<String>,
+    model: Option<String>,
+    base_url: Option<String>,
+    mode: Option<String>,
+    cd: Option<String>,
+    extra_dirs: Vec<String>,
+    resume: Option<String>,
+    max_turns: usize,
+    max_tokens: i64,
+    json: bool,
+    prompt: String,
+}
+
+fn parse_args(argv: &[String]) -> Result<Args, String> {
+    let mut a = Args { max_turns: 20, max_tokens: llm::defaults::MAX_TOKENS, ..Default::default() };
+    let mut words = Vec::new();
+    let mut it = argv.iter();
+    while let Some(x) = it.next() {
+        let mut val = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
+        match x.as_str() {
+            "--provider" => a.provider = Some(val(x)?),
+            "--model" => a.model = Some(val(x)?),
+            "--base-url" => a.base_url = Some(val(x)?),
+            "--mode" => {
+                let m = val(x)?;
+                if a.mode.as_deref() == Some("read-only") && m != "read-only" {
+                    return Err("--plan means --mode read-only; drop the other --mode".into());
+                }
+                a.mode = Some(m);
+            }
+            "--cd" => a.cd = Some(val(x)?),
+            "--add-dir" => a.extra_dirs.push(val(x)?),
+            "--resume" => a.resume = Some(val(x)?),
+            "--plan" => {
+                if a.mode.as_deref().is_some_and(|m| m != "read-only") {
+                    return Err("--plan means --mode read-only; drop the other --mode".into());
+                }
+                a.mode = Some("read-only".into());
+            }
+            "--max-turns" => a.max_turns = val(x)?.parse().map_err(|_| "--max-turns needs a number")?,
+            "--max-tokens" => a.max_tokens = val(x)?.parse().map_err(|_| "--max-tokens needs a number")?,
+            "--json" => a.json = true,
+            s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            s => words.push(s.to_string()),
+        }
+    }
+    a.prompt = words.join(" ");
+    if a.prompt.trim().is_empty() {
+        return Err("missing prompt".into());
+    }
+    Ok(a)
+}
+
+fn event_json(e: &agent::Event) -> Value {
+    match e {
+        agent::Event::ToolCall { name, args } => obj([("type", "tool_call".into()), ("name", name.as_str().into()), ("args", args.as_str().into())]),
+        agent::Event::ToolResult { name, ok, content } => obj([
+            ("type", "tool_result".into()),
+            ("name", name.as_str().into()),
+            ("ok", (*ok).into()),
+            ("content", content.as_str().into()),
+        ]),
+        agent::Event::Final(t) => obj([("type", "final".into()), ("text", t.as_str().into())]),
+    }
+}
+
+pub(crate) fn wire_ctx_handlers(
+    ctx: &mut tools::Ctx,
+    cfg: &BTreeMap<String, String>,
+    mem_cfg: &pmem::MemoryConfig,
+    enable_local_delegate: bool,
+    shared_local_engine: Option<std::rc::Rc<std::cell::RefCell<Option<engine::RunningEngine>>>>,
+) {
+    let on = |k: &str| cfg.get(k).map(|v| v != "false").unwrap_or(true);
+    ctx.secret_vars.extend(custom_env_keys(cfg));
+    ctx.protect_secrets = on("tools.protect_secrets");
+    if mem_cfg.enabled {
+        let mem_root = ctx.root.clone();
+        let mem_sessions = data_dir(cfg).join("sessions");
+        let mem_cfg_cloned = mem_cfg.clone();
+        ctx.memory_handler = Some(Box::new(move |tool_name, args| match tool_name {
+            "recall" => {
+                let path = args.get("path").and_then(|v| v.as_str());
+                let topic = args.get("topic").and_then(|v| v.as_str());
+                let query = args.get("query").and_then(|v| v.as_str());
+                let section = args.get("section").and_then(|v| v.as_str());
+                let budget = args.get("budget").and_then(|v| v.as_int()).and_then(|n| usize::try_from(n).ok());
+                pmem::recall(&mem_root, &mem_cfg_cloned, path, topic, query, section, budget, false)
+            }
+            "memory_write" => {
+                let id = args.get("id").and_then(|v| v.as_str()).ok_or("missing 'id'")?;
+                let topic = args.get("topic").and_then(|v| v.as_str()).ok_or("missing 'topic'")?;
+                let content = args.get("content").and_then(|v| v.as_str()).ok_or("missing 'content'")?;
+                let covers: Vec<String> = args
+                    .get("covers")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                pmem::write_pmd_module(&mem_root, Some(&mem_sessions), id, topic, covers, "cli", content, 0)
+            }
+            _ => Err(format!("unknown memory tool '{tool_name}'")),
+        }));
+    }
+    if enable_local_delegate {
+        let holder = shared_local_engine.unwrap_or_else(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
+        ctx.local_model_handler = Some(engine::build_local_model_handler(cfg.clone(), ctx.root.clone(), holder));
+    }
+    ctx.learning_write_approval = on("learning.write_approval");
+    let learn_home = home::prdt_home();
+    let learn_skills = home::skills_dir();
+    let learn_sessions = data_dir(cfg).join("sessions");
+    ctx.learning_handler = Some(Box::new(move |tool_name, args| match tool_name {
+        "persona_memory" => {
+            let action = args.get("action").and_then(|v| v.as_str()).ok_or("missing 'action'")?;
+            let target = args.get("target").and_then(|v| v.as_str()).ok_or("missing 'target'")?;
+            let content = args.get("content").and_then(|v| v.as_str());
+            let old_text = args.get("old_text").and_then(|v| v.as_str());
+            agent::learning::PersonaStore::from_prdt_home(&learn_home).mutate(target, action, content, old_text)
+        }
+        "skill_manage" => {
+            let action = args.get("action").and_then(|v| v.as_str()).ok_or("missing 'action'")?;
+            let name = args.get("name").and_then(|v| v.as_str()).ok_or("missing 'name'")?;
+            let content = args.get("content").and_then(|v| v.as_str());
+            let old_text = args.get("old_text").and_then(|v| v.as_str());
+            let file_path = args.get("file_path").and_then(|v| v.as_str());
+            agent::learning::manage_skill(&learn_skills, action, name, content, old_text, file_path)
+        }
+        "session_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).ok_or("missing 'query'")?;
+            let limit = args.get("limit").and_then(|v| v.as_int()).and_then(|n| usize::try_from(n).ok()).unwrap_or(5);
+            agent::learning::search_sessions(&learn_sessions, query, limit)
+        }
+        _ => Err(format!("unknown learning tool '{tool_name}'")),
+    }));
+}
+
+fn exec(argv: &[String]) -> Result<(), (bool, String)> {
+    let mut a = parse_args(argv).map_err(|e| (false, format!("{e}\n\n{USAGE}")))?;
+    let json = a.json;
+    let fail = |m: String| (json, m);
+    if a.prompt == "-" {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s).map_err(|e| fail(e.to_string()))?;
+        a.prompt = s;
+    }
+    let cfg = load_config();
+    let get = |k: &str| cfg.get(k).cloned();
+    let on = |k: &str| get(k).map(|v| v != "false").unwrap_or(true);
+
+    let spec = resolve_provider_spec(&cfg, a.provider, a.model, a.base_url);
+    let mode: tools::Mode = a.mode.or(get("defaults.mode")).unwrap_or_else(|| "workspace-write".into()).parse().map_err(fail)?;
+    let root = a.cd.map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let scratch = get("defaults.scratch_dir")
+        .or_else(|| std::env::var("PERIDOT_CLI_SCRATCH").ok())
+        .map(PathBuf::from)
+        .unwrap_or_else(home::tmp_dir);
+
+    // Pre-flight provider + local engine BEFORE creating any session file (Audit #7).
+    let provider = llm::provider(
+        &spec.kind,
+        spec.model.as_deref(),
+        spec.base_url.as_deref(),
+        on("cloud.enabled"),
+        spec.env_key.as_deref(),
+    )
+    .map_err(|e| fail(e.to_string()))?;
+
+    let mut ctx = tools::Ctx::new(&root, mode, scratch, Box::new(|_| false)).map_err(fail)?;
+    for dir in configured_extra_dirs(&cfg).into_iter().chain(a.extra_dirs.iter().map(PathBuf::from)) {
+        ctx.add_root(&dir).map_err(fail)?;
+    }
+    let is_local = engine::is_local_kind(&spec.kind);
+    let _running_engine = if is_local {
+        let local_url = spec
+            .base_url
+            .clone()
+            .unwrap_or_else(|| llm::defaults::LOCAL_URL.to_string());
+        Some(
+            engine::ensure_local_engine(&local_url, &cfg, &ctx.root, &mut |msg| {
+                if !json {
+                    eprintln!("[engine] {}", term_safe(msg));
+                }
+            })
+            .map_err(fail)?,
+        )
+    } else {
+        None
+    };
+
+    let mem_cfg = load_memory_config(&cfg);
+    wire_ctx_handlers(&mut ctx, &cfg, &mem_cfg, !is_local, None);
+
+    if let Some(rest) = a.prompt.trim().strip_prefix("/memory") {
+        let target = rest.trim();
+        let scope = if target.is_empty() { "the dirty communities in this repo".to_string() } else { format!("path '{target}'") };
+        a.prompt = format!(
+            "Update project memory for {scope}: inspect the relevant files, check existing memory via `recall`, and write concise verified `.pmd` modules with exact `file:line` pointers using `memory_write`."
+        );
+    }
+
+    let docs = if on("agent.agents_md") { agent::project_docs_multi(&ctx.roots) } else { String::new() };
+    let heart = agent::learning::load_heart(Some(&home::prdt_home()));
+    let mind_snap = agent::learning::PersonaStore::from_prdt_home(&home::prdt_home()).load_mind_snapshot();
+    let profile = agent::user_profile(&ctx.root, Some(&home::prdt_home()));
+    let skills_cat = if on("agent.skills") {
+        let skills = agent::skills::discover(&ctx.root, Some(&home::skills_dir()));
+        agent::skills::format_catalog(&skills, is_local)
+    } else {
+        String::new()
+    };
+
+    let sessions = on("sessions.enabled").then(|| data_dir(&cfg).join("sessions"));
+    let (mut session, history) = match (&sessions, &a.resume) {
+        (None, Some(_)) => return Err(fail("--resume needs [sessions] enabled = true".into())),
+        (None, None) => (None, Vec::new()),
+        (Some(dir), Some(s_spec)) => {
+            let (s, h) = agent::session::Session::open(dir, s_spec, &spec.kind).map_err(fail)?;
+            (Some(s), h)
+        }
+        (Some(dir), None) => (
+            Some(agent::session::Session::create(dir, &spec.kind, spec.model.as_deref().unwrap_or(""), &ctx.root).map_err(fail)?),
+            Vec::new(),
+        ),
+    };
+    let prompt = llm::Message::User(a.prompt.clone());
+    let mut save_err: Option<String> = None;
+    let mut save = |m: &llm::Message| {
+        if let (Some(s), None) = (session.as_mut(), &save_err) {
+            save_err = s.append(m).err();
+        }
+    };
+    save(&prompt);
+    let mut messages = history;
+    messages.push(prompt);
+    let mut tools_list = agent::tool_specs(on("tools.extra"));
+    if is_local {
+        tools_list.retain(|t| t.name != "local_model");
+    }
+    let eff_overrides = llm::effort::overrides_from_config(&cfg);
+    let eff_profile = llm::effort::resolve_effort_profile(&spec.kind, spec.model.as_deref().unwrap_or(""), None, &eff_overrides);
+    let req_effort = get("defaults.effort")
+        .and_then(|s| {
+            eff_profile
+                .levels
+                .iter()
+                .find(|l| l.eq_ignore_ascii_case(s.as_str()))
+                .cloned()
+        })
+        .unwrap_or_else(|| eff_profile.default_level.clone());
+    let req_thinking = llm::effort::thinking_enabled(&req_effort, eff_profile.supports_thinking);
+    let req = llm::ChatRequest {
+        system: agent::system_prompt_with_heart(&heart, &mind_snap, &docs, &profile, &skills_cat),
+        messages,
+        tools: tools_list,
+        max_tokens: a.max_tokens,
+        effort: Some(req_effort),
+        thinking: req_thinking,
+    };
+    let mut on_event = |e: &agent::Event| {
+        if json {
+            println!("{}", pjson::dumps(&event_json(e)));
+        } else if let agent::Event::ToolCall { name, args } = e {
+            eprintln!("[{}] {}", term_safe(name), args.chars().take(200).collect::<String>());
+        }
+    };
+    let result = agent::run(provider.as_ref(), &ctx, req, a.max_turns, &mut on_event, &mut save);
+    if let Some(e) = &save_err {
+        eprintln!("peridot: session not fully saved: {e}");
+    }
+    if let Some(s) = &session {
+        if json {
+            println!("{}", pjson::dumps(&obj([("type", "session".into()), ("id", s.id.as_str().into())])));
+        } else {
+            eprintln!("session {} (resume with --resume {})", s.id, s.id);
+        }
+    }
+    let text = result.map_err(fail)?;
+    if !json {
+        println!("{}", term_safe(&text));
+    }
+    Ok(())
+}
+
+/// `[defaults] data_dir`, else `<prdt_home>` (`%USERPROFILE%\.prdt`).
+pub(crate) fn data_dir(cfg: &BTreeMap<String, String>) -> PathBuf {
+    cfg.get("defaults.data_dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(home::prdt_home)
+}
+
+/// Every valid `[providers.*] env_key`: bash must not see those either.
+fn custom_env_keys(cfg: &BTreeMap<String, String>) -> Vec<String> {
+    cfg.iter()
+        .filter(|(k, v)| k.starts_with("providers.") && k.ends_with(".env_key") && llm::valid_env_key(v))
+        .map(|(_, v)| v.clone())
+        .collect()
+}
+
+pub(crate) fn list_sessions_text(cfg: &BTreeMap<String, String>) -> Result<String, String> {
+    if cfg.get("sessions.enabled").is_some_and(|v| v == "false") {
+        return Err("sessions are off: [sessions] enabled = false".into());
+    }
+    let all = agent::session::list(&data_dir(cfg).join("sessions"));
+    if all.is_empty() {
+        return Ok("no sessions".into());
+    }
+    let lines: Vec<String> = all
+        .into_iter()
+        .map(|s| format!("{}  {}  {:>4}  {}", s.id, agent::session::utc(s.time), s.entries, s.first_prompt))
+        .collect();
+    Ok(lines.join("\n"))
+}
+
+fn list_sessions() -> Result<(), String> {
+    let cfg = load_config();
+    println!("{}", list_sessions_text(&cfg)?);
+    Ok(())
+}
+
+pub(crate) fn load_memory_config(cfg: &BTreeMap<String, String>) -> pmem::MemoryConfig {
+    let mut m = pmem::MemoryConfig::default();
+    if cfg.get("memory.enabled").is_some_and(|v| v == "false") {
+        m.enabled = false;
+    }
+    if let Some(v) = cfg.get("memory.default_budget").and_then(|s| s.parse().ok()) {
+        m.default_budget = v;
+    }
+    if let Some(v) = cfg.get("memory.small_bypass_tokens").and_then(|s| s.parse().ok()) {
+        m.small_bypass_tokens = v;
+    }
+    m
+}
+
+fn parse_memory_args(argv: &[String], cwd: &Path) -> Result<(PathBuf, String, Vec<String>), String> {
+    let mut root = cwd.to_path_buf();
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        if argv[i] == "--cd" {
+            let v = argv.get(i + 1).ok_or("--cd needs a directory")?;
+            root = PathBuf::from(v);
+            i += 2;
+        } else {
+            rest.push(argv[i].clone());
+            i += 1;
+        }
+    }
+    let sub = rest.first().map(String::as_str).unwrap_or("recall").to_string();
+    let sub_args = if rest.is_empty() { Vec::new() } else { rest[1..].to_vec() };
+    Ok((root, sub, sub_args))
+}
+
+fn memory_cmd_with_cfg(argv: &[String], cfg: &BTreeMap<String, String>, cwd: &Path) -> Result<String, String> {
+    let (root, sub, sub_args_vec) = parse_memory_args(argv, cwd)?;
+    if matches!(sub.as_str(), "help" | "--help" | "-h") {
+        return Ok(MEMORY_USAGE.to_string());
+    }
+    let mem_cfg = load_memory_config(cfg);
+    if !mem_cfg.enabled {
+        return Err("memory is off: [memory] enabled = false".into());
+    }
+    let data = data_dir(cfg);
+    let sub_args = sub_args_vec.as_slice();
+    let flag_val = |args: &[String], name: &str| -> Option<String> {
+        args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+    };
+    let has_flag = |args: &[String], name: &str| args.iter().any(|a| a == name);
+    let json = has_flag(sub_args, "--json");
+    let budget = flag_val(sub_args, "--budget").and_then(|s| s.parse::<usize>().ok());
+
+    let out = match sub.as_str() {
+        "init" => {
+            let write_agents = has_flag(sub_args, "--write-agents-md");
+            let skill_dir = flag_val(sub_args, "--write-skill").map(PathBuf::from);
+            pmem::init(&root, &data, &mem_cfg, write_agents, skill_dir.as_deref())?
+        }
+        "index" => {
+            let dirty = has_flag(sub_args, "--dirty");
+            pmem::index(&root, &mem_cfg, dirty, json)?
+        }
+        "recall" => {
+            let path = flag_val(sub_args, "--path");
+            let topic = flag_val(sub_args, "--topic");
+            let query = flag_val(sub_args, "--query");
+            let section = flag_val(sub_args, "--section");
+            pmem::recall(&root, &mem_cfg, path.as_deref(), topic.as_deref(), query.as_deref(), section.as_deref(), budget, json)?
+        }
+        "focus" => {
+            let pos = memory_positional_args(sub_args);
+            let target = pos.first().copied().ok_or("focus needs <path|symbol>")?;
+            pmem::focus(&root, &mem_cfg, target, budget, json)?
+        }
+        "query" => {
+            let q = memory_positional_args(sub_args);
+            if q.is_empty() {
+                return Err("query needs <text>".into());
+            }
+            pmem::query(&root, &mem_cfg, &q.join(" "), budget, json)?
+        }
+        "trace" => {
+            let pos = memory_positional_args(sub_args);
+            let id = pos.first().copied().ok_or("trace needs <id>")?;
+            pmem::trace(&root, id, json)?
+        }
+        "record" => {
+            let kind = flag_val(sub_args, "--kind").unwrap_or_else(|| "decision".into());
+            let title = flag_val(sub_args, "--title").ok_or("record needs --title")?;
+            let body = flag_val(sub_args, "--body").ok_or("record needs --body")?;
+            let rationale = flag_val(sub_args, "--rationale").unwrap_or_default();
+            let origin = flag_val(sub_args, "--origin").unwrap_or_else(|| "cli".into());
+            let supersedes = flag_val(sub_args, "--supersedes");
+            let mut anchors = Vec::new();
+            for w in sub_args.windows(2) {
+                if w[0] == "--anchor" {
+                    anchors.push(pmem::store::Anchor { path: w[1].clone(), symbol: None, sha256: String::new() });
+                }
+            }
+            let fact = pmem::store::Fact {
+                id: String::new(),
+                kind,
+                title,
+                body,
+                rationale,
+                anchors,
+                tags: Vec::new(),
+                origin,
+                status: "active".into(),
+                created_at: 0,
+                supersedes,
+            };
+            let saved = pmem::record_fact(&root, fact)?;
+            format!("recorded fact {} ({})", saved.id, saved.title)
+        }
+        "ingest" => {
+            let src = sub_args.first().map(String::as_str).unwrap_or("-");
+            let text = if src == "-" {
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+                s
+            } else {
+                std::fs::read_to_string(src).map_err(|e| format!("{src}: {e}"))?
+            };
+            let n = pmem::import_facts(&root, &text)?;
+            format!("ingested {n} facts")
+        }
+        "build" => {
+            let proj = pmem::root::find_project_root(&root);
+            let mem_dir = pmem::root::memory_dir(&proj);
+            let sessions_dir = data.join("sessions");
+            let idx_out = pmem::index(&proj, &mem_cfg, true, false)?;
+            let (mined, _) = pmem::build::mine_sessions(&proj, &mem_dir, &sessions_dir)?;
+            let agents_changed = pmem::build::upsert_agents_md(&proj)?;
+            format!("{idx_out}\nmined_session_entries={mined} | agents_md_updated={agents_changed}")
+        }
+        "compact" => {
+            let dry_run = has_flag(sub_args, "--dry-run");
+            pmem::compact(&root, dry_run, json)?
+        }
+        "live" => {
+            let kind = sub_args.first().map(String::as_str).unwrap_or("git-status");
+            pmem::live_view(&root, kind)?
+        }
+        "status" => pmem::status(&root, json)?,
+        "verify" => pmem::verify(&root, json)?,
+        "export" => {
+            let proj = pmem::root::find_project_root(&root);
+            let mem_dir = pmem::root::memory_dir(&proj);
+            let jsonl = pmem::store::export_facts_jsonl(&mem_dir)?;
+            if let Some(dest) = sub_args.first().filter(|s| s.as_str() != "-") {
+                pmem::store::write_atomic(std::path::Path::new(dest), jsonl.as_bytes())?;
+                format!("exported facts to {dest}")
+            } else {
+                jsonl
+            }
+        }
+        "import" => {
+            let src = sub_args.first().map(String::as_str).ok_or("import needs <file | ->")?;
+            let text = if src == "-" {
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+                s
+            } else {
+                std::fs::read_to_string(src).map_err(|e| format!("{src}: {e}"))?
+            };
+            let n = pmem::import_facts(&root, &text)?;
+            format!("imported {n} facts")
+        }
+        other => return Err(format!("unknown memory subcommand '{other}'\n\n{MEMORY_USAGE}")),
+    };
+    Ok(out)
+}
+
+fn memory_cmd(argv: &[String]) -> Result<(), String> {
+    let cfg = load_config();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let out = memory_cmd_with_cfg(argv, &cfg, &cwd)?;
+    if !out.is_empty() {
+        println!("{}", term_safe(&out));
+    }
+    Ok(())
+}
+
+fn skills_cmd(argv: &[String], cwd: &Path) -> Result<(), String> {
+    let sub = argv.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => {
+            let found = agent::skills::discover(cwd, Some(&home::skills_dir()));
+            if found.is_empty() {
+                println!("no skills found in {} or {}", tools::show(&cwd.join("skills")), tools::show(&home::skills_dir()));
+            } else {
+                for s in found {
+                    println!("{} [{}] — {} ({})", s.name, s.targets, s.description, tools::show(&s.path));
+                }
+            }
+            Ok(())
+        }
+        "install" => {
+            let repo = argv.get(1).ok_or("usage: peridot skills install <owner/repo | https://github.com/...>")?;
+            let names = setup::install_skills_from_github(repo, &home::skills_dir())?;
+            println!("installed skills into {}: {}", tools::show(&home::skills_dir()), names.join(", "));
+            Ok(())
+        }
+        other => Err(format!("unknown skills subcommand '{other}' (use: list, install <repo>)")),
+    }
+}
+
+fn workspace_cmd(argv: &[String], cwd: &Path) -> Result<(), String> {
+    let mut cfg = load_config();
+    let mut dirs = configured_extra_dirs(&cfg);
+    let sub = argv.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => {
+            println!("primary: {}", tools::show(cwd));
+            if dirs.is_empty() {
+                println!("extra workspaces: (none; add with `peridot workspace add <dir>`)");
+            } else {
+                for (i, d) in dirs.iter().enumerate() {
+                    println!("  [{}] {}", i + 1, tools::show(d));
+                }
+            }
+            Ok(())
+        }
+        "add" => {
+            let target = argv.get(1).ok_or("usage: peridot workspace add <dir>")?;
+            let canon = std::fs::canonicalize(target).map_err(|e| format!("{target}: {e}"))?;
+            if !canon.is_dir() {
+                return Err(format!("{} is not a directory", tools::show(&canon)));
+            }
+            if !dirs.iter().any(|d| same_workspace_path(d, &canon)) {
+                if dirs.len() + 1 >= tools::MAX_WORKSPACES {
+                    return Err(format!("workspace limit reached (max {} folders)", tools::MAX_WORKSPACES));
+                }
+                dirs.push(canon.clone());
+            }
+            let joined = dirs.iter().map(|d| tools::show(d)).collect::<Vec<_>>().join(";");
+            cfg.insert("workspace.folders".into(), joined);
+            home::write_config(&cfg)?;
+            println!("added workspace: {} (total extra={})", tools::show(&canon), dirs.len());
+            Ok(())
+        }
+        "remove" => {
+            let target = argv.get(1).ok_or("usage: peridot workspace remove <dir>")?;
+            let canon = std::fs::canonicalize(target).unwrap_or_else(|_| PathBuf::from(target));
+            let before = dirs.len();
+            dirs.retain(|d| !same_workspace_path(d, &canon) && !tools::show(d).eq_ignore_ascii_case(target));
+            if dirs.len() == before {
+                return Err(format!("workspace '{target}' not found"));
+            }
+            if dirs.is_empty() {
+                cfg.remove("workspace.folders");
+            } else {
+                let joined = dirs.iter().map(|d| tools::show(d)).collect::<Vec<_>>().join(";");
+                cfg.insert("workspace.folders".into(), joined);
+            }
+            home::write_config(&cfg)?;
+            println!("removed workspace: {target}");
+            Ok(())
+        }
+        other => Err(format!("unknown workspace subcommand '{other}' (use: list, add <dir>, remove <dir>)")),
+    }
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    match argv.first().map(String::as_str) {
+        Some("setup") => match setup::run_wizard(argv.get(1).map(String::as_str), &cwd) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        Some("config") => match setup::run_config() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        Some("doctor") => match setup::run_doctor(&cwd) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        Some("skills") => match skills_cmd(&argv[1..], &cwd) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        Some("workspace" | "ws") => match workspace_cmd(&argv[1..], &cwd) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        Some("exec") => match exec(&argv[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err((json, msg)) => {
+                if json {
+                    println!("{}", pjson::dumps(&obj([("type", "error".into()), ("message", msg.as_str().into())])));
+                } else {
+                    eprintln!("peridot: {}", term_safe(&msg));
+                }
+                ExitCode::FAILURE
+            }
+        },
+        Some("sessions") => match list_sessions() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("peridot: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("memory" | "mem") => match memory_cmd(&argv[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        Some("--version" | "-V") => {
+            println!("peridot {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Some("help" | "--help" | "-h") => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Some("tui") => match parse_tui_opts(&argv[1..]).and_then(tui::run) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        None => match tui::run(TuiOpts::default()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        Some(first) if first.starts_with("--") => match parse_tui_opts(&argv).and_then(tui::run) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_sections_and_quotes() {
+        let c = parse_config("\u{feff}# c\n[cloud]\nenabled = false\n[defaults]\nprovider = \"anthropic\"  # note\nmodel=claude-opus-5-5\n");
+        assert_eq!(c.get("cloud.enabled").map(String::as_str), Some("false"));
+        assert_eq!(c.get("defaults.provider").map(String::as_str), Some("anthropic"));
+        assert_eq!(c.get("defaults.model").map(String::as_str), Some("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn config_round_trip_preserves_windows_backslashes_and_hashes() {
+        let _guard = home::env_lock();
+        let scratch = tools::test_scratch_dir("pcli_cfg_roundtrip");
+        let _ = std::fs::remove_dir_all(&scratch);
+        let prev_home = std::env::var("PERIDOT_HOME").ok();
+        let prev_cfg = std::env::var("PERIDOT_CLI_CONFIG").ok();
+        std::env::set_var("PERIDOT_HOME", &scratch);
+        std::env::remove_var("PERIDOT_CLI_CONFIG");
+
+        let mut cfg = BTreeMap::new();
+        cfg.insert("workspace.folders".into(), r"E:\Peridot-bin;E:\My #1 Dir\proj".into());
+        cfg.insert("engine.model".into(), r"E:\Peridot\models\qwen.gguf".into());
+        home::write_config(&cfg).unwrap();
+        let loaded = load_config();
+        assert_eq!(loaded.get("workspace.folders").map(String::as_str), Some(r"E:\Peridot-bin;E:\My #1 Dir\proj"));
+        assert_eq!(loaded.get("engine.model").map(String::as_str), Some(r"E:\Peridot\models\qwen.gguf"));
+
+        home::write_config(&loaded).unwrap();
+        let loaded2 = load_config();
+        assert_eq!(loaded, loaded2);
+
+        if let Some(v) = prev_home { std::env::set_var("PERIDOT_HOME", v); } else { std::env::remove_var("PERIDOT_HOME"); }
+        if let Some(v) = prev_cfg { std::env::set_var("PERIDOT_CLI_CONFIG", v); } else { std::env::remove_var("PERIDOT_CLI_CONFIG"); }
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn args() {
+        let v: Vec<String> = ["--provider", "gemini", "--json", "fix", "the", "bug"].iter().map(|s| s.to_string()).collect();
+        let a = parse_args(&v).unwrap();
+        assert_eq!(a.provider.as_deref(), Some("gemini"));
+        assert!(a.json);
+        assert_eq!(a.prompt, "fix the bug");
+        assert!(parse_args(&["--mode".to_string()]).is_err());
+        assert!(parse_args(&["--bogus".to_string(), "x".to_string()]).is_err());
+    }
+
+    #[test]
+    fn plan_flag() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_args(&v(&["--plan", "x"])).unwrap().mode.as_deref(), Some("read-only"));
+        assert!(parse_args(&v(&["--plan", "--mode", "yolo", "x"])).is_err());
+        assert!(parse_args(&v(&["--mode", "yolo", "--plan", "x"])).is_err());
+        assert!(parse_args(&v(&["--mode", "read-only", "--plan", "x"])).is_ok());
+        assert_eq!(parse_args(&v(&["--resume", "abc@e3", "x"])).unwrap().resume.as_deref(), Some("abc@e3"));
+    }
+
+    #[test]
+    fn escape_codes_are_neutralised() {
+        assert_eq!(term_safe("ok\x1b[2K\rfake\x07\n\tnext"), "ok?[2K?fake?\n\tnext");
+    }
+
+    #[test]
+    fn named_providers_and_env_keys() {
+        let c = parse_config("[providers.proxy]\nkind = \"openai\"\nenv_key = \"PROXY_KEY\"\n[providers.bad]\nenv_key = \"bad key\"\n");
+        assert_eq!(c.get("providers.proxy.kind").map(String::as_str), Some("openai"));
+        assert_eq!(custom_env_keys(&c), vec!["PROXY_KEY".to_string()]);
+    }
+
+    #[test]
+    fn memory_args_help_and_disabled_config() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let cwd = Path::new(r"E:\Peridot CLI");
+
+        let (r, sub, rest) = parse_memory_args(&v(&["--cd", r"E:\Other", "focus", "src/main.rs"]), cwd).unwrap();
+        assert_eq!(r, PathBuf::from(r"E:\Other"));
+        assert_eq!(sub, "focus");
+        assert_eq!(rest, vec!["src/main.rs"]);
+
+        let (r, sub, rest) = parse_memory_args(&v(&["query", "foo", "bar", "--json"]), cwd).unwrap();
+        assert_eq!(r, cwd);
+        assert_eq!(sub, "query");
+        assert_eq!(rest, vec!["foo", "bar", "--json"]);
+
+        let (_, sub, _) = parse_memory_args(&v(&["compact", "--dry-run"]), cwd).unwrap();
+        assert_eq!(sub, "compact");
+
+        let help_out = memory_cmd_with_cfg(&v(&["--help"]), &BTreeMap::new(), cwd).unwrap();
+        assert!(help_out.contains("peridot memory") && help_out.contains("focus <path|symbol>"));
+
+        let mut off_cfg = BTreeMap::new();
+        off_cfg.insert("memory.enabled".to_string(), "false".to_string());
+        let err = memory_cmd_with_cfg(&v(&["status"]), &off_cfg, cwd).unwrap_err();
+        assert!(err.contains("memory is off"));
+    }
+
+    #[test]
+    fn tui_opts_parsing() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let opts = parse_tui_opts(&v(&["--provider", "nim", "--plan", "--cd", r"E:\Peridot CLI"])).unwrap();
+        assert_eq!(opts.provider.as_deref(), Some("nim"));
+        assert_eq!(opts.mode.as_deref(), Some("read-only"));
+        assert_eq!(opts.cd.as_deref(), Some(r"E:\Peridot CLI"));
+        assert!(parse_tui_opts(&v(&["--unknown"])).is_err());
+    }
+
+    #[test]
+    fn memory_positional_and_workspace_dedup() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            memory_positional_args(&v(&["--budget", "1200", "src/main.rs", "--json"])),
+            vec!["src/main.rs"]
+        );
+        assert_eq!(
+            memory_positional_args(&v(&["auth", "--budget", "900", "tokens"])),
+            vec!["auth", "tokens"]
+        );
+        assert!(same_workspace_path(Path::new(r"\\?\E:\Peridot CLI"), Path::new(r"E:\Peridot CLI")));
+    }
+}
+
+fn memory_positional_args(args: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--budget" {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        out.push(a);
+        i += 1;
+    }
+    out
+}
+
+fn same_workspace_path(a: &Path, b: &Path) -> bool {
+    let sa = tools::show(a);
+    let sb = tools::show(b);
+    if cfg!(windows) {
+        sa.eq_ignore_ascii_case(&sb)
+    } else {
+        sa == sb
+    }
+}
