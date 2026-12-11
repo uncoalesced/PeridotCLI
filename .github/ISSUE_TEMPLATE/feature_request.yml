@@ -1,0 +1,44 @@
+name: Feature Request
+description: Propose a new command, provider integration, memory feature, or ergonomic improvement.
+title: "[Feature]: "
+labels:
+  - enhancement
+  - triage
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What workflow gap or friction does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the CLI command, flag, configuration, or behavior you want added.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - TUI & Interactive Input
+        - Local Engine & llama-server
+        - Cloud Providers & Models
+        - Project Memory (pmem)
+        - Skills & Persona Learning
+        - Installers & Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: offline_impact
+    attributes:
+      label: Offline & Zero-Dependency Impact
+      description: Does this proposal stay dependency-free (`std` only) and work without internet telemetry?
+    validations:
+      required: true
