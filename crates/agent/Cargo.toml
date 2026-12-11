@@ -1,0 +1,11 @@
+[package]
+name = "agent"
+description = "Agent loop: model, tool calls, permission checks, results, repeat."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pjson = { path = "../json" }
+llm = { path = "../llm" }
+tools = { path = "../tools" }
