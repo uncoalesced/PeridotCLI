@@ -1,0 +1,9 @@
+[package]
+name = "tools"
+description = "read / write / edit / bash / grep tools and permission modes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pjson = { path = "../json" }
