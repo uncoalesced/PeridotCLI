@@ -1,0 +1,1254 @@
+//! Built-in tools (read, write, edit, bash, grep) and permission modes.
+//!
+//! Modes:
+//! - `read-only`: read and grep inside the workspace; everything else denied or asked.
+//! - `workspace-write`: adds write/edit inside the workspace; bash needs approval.
+//! - `yolo`: everything allowed, anywhere.
+//! An "ask" goes to `Ctx::approve`; headless `exec` answers no.
+
+use pjson::{obj, Value};
+use std::cell::RefCell;
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    ReadOnly,
+    WorkspaceWrite,
+    Yolo,
+}
+
+impl std::str::FromStr for Mode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "read-only" => Ok(Mode::ReadOnly),
+            "workspace-write" => Ok(Mode::WorkspaceWrite),
+            "yolo" => Ok(Mode::Yolo),
+            _ => Err(format!("unknown mode '{s}' (read-only, workspace-write, yolo)")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    Plan,
+    Manual,
+    AcceptEdits,
+    Auto,
+}
+
+impl PermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PermissionMode::Plan => "plan",
+            PermissionMode::Manual => "manual",
+            PermissionMode::AcceptEdits => "accept-edits",
+            PermissionMode::Auto => "auto",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            PermissionMode::Plan => "Explores and presents a plan; blocks edits and shell writes",
+            PermissionMode::Manual => "Asks before edits and most commands",
+            PermissionMode::AcceptEdits => "Edits workspace files without asking; commands follow /access",
+            PermissionMode::Auto => "Auto-approves workspace edits; commands follow /access",
+        }
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            PermissionMode::Auto => PermissionMode::Manual,
+            PermissionMode::Manual => PermissionMode::AcceptEdits,
+            PermissionMode::AcceptEdits => PermissionMode::Plan,
+            PermissionMode::Plan => PermissionMode::Auto,
+        }
+    }
+}
+
+impl std::str::FromStr for PermissionMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "plan" => Ok(PermissionMode::Plan),
+            "manual" => Ok(PermissionMode::Manual),
+            "accept-edits" | "accept_edits" | "acceptedits" => Ok(PermissionMode::AcceptEdits),
+            "auto" => Ok(PermissionMode::Auto),
+            other => Err(format!("unknown permissions '{other}' (use: plan | manual | accept-edits | auto)")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessLevel {
+    Strict,
+    Auto,
+    Full,
+}
+
+impl AccessLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccessLevel::Strict => "strict",
+            AccessLevel::Auto => "auto",
+            AccessLevel::Full => "full",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            AccessLevel::Strict => "Ask before every file write and shell command",
+            AccessLevel::Auto => "Auto-allow safe read-only commands (ls, git status); ask for others",
+            AccessLevel::Full => "Unrestricted local shell and filesystem access",
+        }
+    }
+}
+
+impl std::str::FromStr for AccessLevel {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "strict" | "request-review" => Ok(AccessLevel::Strict),
+            "auto" => Ok(AccessLevel::Auto),
+            "full" | "turbo" => Ok(AccessLevel::Full),
+            other => Err(format!("unknown access '{other}' (use: strict | auto | full)")),
+        }
+    }
+}
+
+/// Returns true only for single, unchained read-only inspection commands.
+pub fn is_safe_readonly_command(cmd: &str) -> bool {
+    let t = cmd.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.chars().any(|c| matches!(c, ';' | '&' | '|' | '>' | '<' | '`' | '\n' | '\r')) || t.contains("$(") {
+        return false;
+    }
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    let Some(first_raw) = parts.first() else {
+        return false;
+    };
+    let bin = Path::new(first_raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first_raw)
+        .to_ascii_lowercase();
+    let bin = bin.strip_suffix(".exe").unwrap_or(&bin);
+    match bin {
+        "ls" | "dir" | "pwd" | "whoami" | "uname" | "wc" | "tree" | "stat" | "file" | "which" | "where" => true,
+        "git" => {
+            let sub = parts.get(1).copied().unwrap_or("");
+            let allowed_sub = matches!(sub, "status" | "diff" | "log" | "show" | "rev-parse" | "branch");
+            let unsafe_flag = parts[1..].iter().any(|p| {
+                *p == "--output"
+                    || p.starts_with("--output=")
+                    || *p == "--ext-diff"
+                    || *p == "-c"
+                    || p.starts_with("-c")
+                    || matches!(
+                        *p,
+                        "-d"
+                            | "-D"
+                            | "--delete"
+                            | "-m"
+                            | "-M"
+                            | "--move"
+                            | "-f"
+                            | "--force"
+                            | "--set-upstream-to"
+                            | "--unset-upstream"
+                            | "--edit-description"
+                    )
+                    || p.starts_with("--set-upstream-to=")
+            });
+            allowed_sub && !unsafe_flag
+        }
+        "rustc" => matches!(parts.get(1).copied(), Some("--version")),
+        _ => false,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Decision {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// Orthogonal `/permissions` + `/access` decision engine (stricter policy wins).
+pub fn decide_combined(
+    perm: PermissionMode,
+    access: AccessLevel,
+    tool: &str,
+    inside: bool,
+    bash_cmd: Option<&str>,
+) -> Decision {
+    use Decision::*;
+    if perm == PermissionMode::Auto && access == AccessLevel::Full {
+        return Allow;
+    }
+    if matches!(tool, "plan" | "recall" | "local_model" | "session_search") {
+        return Allow;
+    }
+    if matches!(tool, "read" | "grep" | "ls" | "find") {
+        if inside {
+            return Allow;
+        }
+        return if access == AccessLevel::Full && perm != PermissionMode::Plan {
+            Allow
+        } else {
+            Ask
+        };
+    }
+    if perm == PermissionMode::Plan {
+        return Deny;
+    }
+    match tool {
+        "write" | "edit" | "memory_write" => {
+            if !inside && access != AccessLevel::Full {
+                Deny
+            } else if access == AccessLevel::Strict || perm == PermissionMode::Manual {
+                Ask
+            } else {
+                Allow
+            }
+        }
+        "persona_memory" | "skill_manage" => {
+            if access == AccessLevel::Strict || perm == PermissionMode::Manual {
+                Ask
+            } else if access == AccessLevel::Full {
+                Allow
+            } else {
+                Ask
+            }
+        }
+        "bash" => match access {
+            AccessLevel::Strict => Ask,
+            AccessLevel::Full => {
+                if perm == PermissionMode::Manual {
+                    Ask
+                } else {
+                    Allow
+                }
+            }
+            AccessLevel::Auto => {
+                if perm != PermissionMode::Manual && bash_cmd.is_some_and(is_safe_readonly_command) {
+                    Allow
+                } else {
+                    Ask
+                }
+            }
+        },
+        _ => Deny,
+    }
+}
+
+pub const MAX_WORKSPACES: usize = 32;
+
+pub struct Ctx {
+    /// Primary canonical workspace root.
+    pub root: PathBuf,
+    /// All attached canonical workspace roots (supports up to `MAX_WORKSPACES`, >= 16).
+    pub roots: Vec<PathBuf>,
+    pub mode: Mode,
+    pub permission_mode: PermissionMode,
+    pub access_level: AccessLevel,
+    /// Where full bash output goes when it is truncated.
+    pub scratch: PathBuf,
+    pub approve: Box<dyn Fn(&str) -> bool>,
+    /// The model's current plan, (step, status), set by the `plan` tool.
+    pub plan: RefCell<Vec<(String, String)>>,
+    /// Env vars removed from every bash command: `SECRET_VARS` plus custom provider keys.
+    pub secret_vars: Vec<String>,
+    /// `[tools] protect_secrets`: key files (.env, *.pem, id_rsa, ...) need approval and grep skips them.
+    pub protect_secrets: bool,
+    /// Optional handler for `recall` and `memory_write` tools when `[memory] enabled = true`.
+    pub memory_handler: Option<Box<dyn Fn(&str, &Value) -> Result<String, String>>>,
+    /// Optional handler for `local_model` delegation (cloud orchestrator -> local GPU model).
+    pub local_model_handler: Option<Box<dyn Fn(&str, Option<&str>) -> Result<String, String>>>,
+    /// Require interactive approval before agent mutates global persona memory or skills.
+    pub learning_write_approval: bool,
+    /// Optional handler for `persona_memory`, `skill_manage`, and `session_search` tools.
+    pub learning_handler: Option<Box<dyn Fn(&str, &Value) -> Result<String, String>>>,
+}
+
+    /// File names that usually hold keys or passwords. Templates like `.env.example` are not secret.
+pub fn resolve_normalized(p: &Path) -> Result<PathBuf, String> {
+    let mut norm = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                norm.pop();
+            }
+            Component::CurDir => {}
+            other => norm.push(other),
+        }
+    }
+    let mut existing = norm;
+    let mut rest = Vec::new();
+    // symlink_metadata, not exists(): a dangling link must count as existing, then fail below.
+    while fs::symlink_metadata(&existing).is_err() {
+        match existing.file_name() {
+            Some(n) => rest.push(n.to_owned()),
+            None => break,
+        }
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut out = match fs::canonicalize(&existing) {
+        Ok(c) => c,
+        Err(_) if fs::symlink_metadata(&existing).is_ok() => {
+            return Err(format!("{}: link target is missing; refusing to follow it", show(&existing)))
+        }
+        Err(_) => existing,
+    };
+    for n in rest.iter().rev() {
+        out.push(n);
+    }
+    Ok(out)
+}
+
+pub fn is_secret_file(p: &Path) -> bool {
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else { return false };
+    // Windows opens `x.pem::$DATA` and `x.pem.` as `x.pem`: drop the stream part and trailing dots/spaces.
+    let n = name.split(':').next().unwrap_or("").trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    if n.ends_with(".env") {
+        return true;
+    }
+    if n.starts_with(".env") {
+        return !matches!(n.as_str(), ".env.example" | ".env.sample" | ".env.template");
+    }
+    matches!(n.as_str(), ".netrc" | "_netrc" | ".npmrc" | ".pypirc" | "credentials" | "credentials.json" | ".git-credentials")
+        || n.starts_with("id_rsa")
+        || n.starts_with("id_ed25519")
+        || n.starts_with("id_ecdsa")
+        || [".pem", ".key", ".pfx", ".p12", ".keystore", ".jks"].iter().any(|e| n.ends_with(e))
+}
+
+impl Ctx {
+    pub fn new(root: &Path, mode: Mode, scratch: PathBuf, approve: Box<dyn Fn(&str) -> bool>) -> Result<Self, String> {
+        let root = fs::canonicalize(root).map_err(|e| format!("workspace {}: {e}", root.display()))?;
+        let secret_vars = SECRET_VARS.iter().map(|s| s.to_string()).collect();
+        let (permission_mode, access_level) = match mode {
+            Mode::ReadOnly => (PermissionMode::Plan, AccessLevel::Strict),
+            Mode::WorkspaceWrite => (PermissionMode::AcceptEdits, AccessLevel::Auto),
+            Mode::Yolo => (PermissionMode::Auto, AccessLevel::Full),
+        };
+        Ok(Ctx {
+            roots: vec![root.clone()],
+            root,
+            mode,
+            permission_mode,
+            access_level,
+            scratch,
+            approve,
+            plan: RefCell::new(Vec::new()),
+            secret_vars,
+            protect_secrets: true,
+            memory_handler: None,
+            local_model_handler: None,
+            learning_write_approval: true,
+            learning_handler: None,
+        })
+    }
+
+    /// Absolute, normalised path; the existing part is canonicalised so `..` and links can't escape.
+    /// A link whose target is missing is refused: a write would follow it to wherever it points.
+    pub fn resolve(&self, p: &str) -> Result<PathBuf, String> {
+        let joined = if Path::new(p).is_absolute() { PathBuf::from(p) } else { self.root.join(p) };
+        resolve_normalized(&joined)
+    }
+
+    pub fn add_root(&mut self, dir: &Path) -> Result<PathBuf, String> {
+        let canon = fs::canonicalize(dir).map_err(|e| format!("workspace {}: {e}", dir.display()))?;
+        if !canon.is_dir() {
+            return Err(format!("workspace {} is not a directory", show(&canon)));
+        }
+        if self.roots.iter().any(|r| r == &canon) {
+            return Ok(canon);
+        }
+        if self.roots.len() >= MAX_WORKSPACES {
+            return Err(format!("workspace limit reached (max {MAX_WORKSPACES} folders)"));
+        }
+        self.roots.push(canon.clone());
+        Ok(canon)
+    }
+
+    pub fn set_policies(&mut self, perm: PermissionMode, access: AccessLevel) {
+        self.permission_mode = perm;
+        self.access_level = access;
+        self.mode = match (perm, access) {
+            (PermissionMode::Auto, AccessLevel::Full) => Mode::Yolo,
+            (PermissionMode::Plan, _) => Mode::ReadOnly,
+            _ => Mode::WorkspaceWrite,
+        };
+    }
+
+    pub fn is_inside(&self, path: &Path) -> bool {
+        path.starts_with(&self.root) || self.roots.iter().any(|r| path.starts_with(r))
+    }
+
+    fn check(&self, tool: &str, path: &Path, what: &str) -> Result<(), String> {
+        self.check_cmd(tool, path, what, None)
+    }
+
+    fn check_cmd(&self, tool: &str, path: &Path, what: &str, bash_cmd: Option<&str>) -> Result<(), String> {
+        let mut d = decide_combined(
+            self.permission_mode,
+            self.access_level,
+            tool,
+            self.is_inside(path),
+            bash_cmd,
+        );
+        if !self.learning_write_approval && d == Decision::Ask && matches!(tool, "persona_memory" | "skill_manage") {
+            d = Decision::Allow;
+        }
+        // Key files never go to the model without a yes, even inside the workspace.
+        let full_yolo = self.permission_mode == PermissionMode::Auto && self.access_level == AccessLevel::Full;
+        if self.protect_secrets && d == Decision::Allow && !full_yolo && is_secret_file(path) {
+            d = Decision::Ask;
+        }
+        let ok = match d {
+            Decision::Allow => true,
+            Decision::Ask => (self.approve)(what),
+            Decision::Deny => false,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "denied by permissions ({}/{}) for {what}",
+                self.permission_mode.as_str(),
+                self.access_level.as_str()
+            ))
+        }
+    }
+}
+
+pub fn show(p: &Path) -> String {
+    let s = p.display().to_string();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+/// Portable scratch root for unit tests (honors `PERIDOT_TEST_SCRATCH`, keeps C:\ clean on Windows).
+pub fn test_scratch_dir(sub: &str) -> PathBuf {
+    if let Ok(v) = std::env::var("PERIDOT_TEST_SCRATCH") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t).join(sub);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let e_drive = Path::new(r"E:\");
+        if e_drive.is_dir() {
+            return PathBuf::from(r"E:\Peridot-scratch\pcli-tests").join(sub);
+        }
+    }
+    std::env::temp_dir().join("peridot-cli-tests").join(sub)
+}
+
+#[cfg(windows)]
+fn replace_file_windows(src: &Path, dst: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(format!("MoveFileExW failed: {}", std::io::Error::last_os_error()))
+    }
+}
+
+/// Write bytes atomically via a temp file in the destination directory and OS atomic replace.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", show(parent)))?;
+        }
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp.{pid}.{nanos}"));
+    fs::write(&tmp_path, bytes).map_err(|e| format!("{}: {e}", show(&tmp_path)))?;
+    #[cfg(windows)]
+    {
+        if let Err(e) = replace_file_windows(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("{}: {e}", show(path)));
+        }
+    }
+    Ok(())
+}
+
+fn schema(props: &[(&str, &str, &str)], required: &[&str]) -> Value {
+    let p = props
+        .iter()
+        .map(|(n, t, d)| (n.to_string(), obj([("type", (*t).into()), ("description", (*d).into())])))
+        .collect();
+    obj([
+        ("type", "object".into()),
+        ("properties", Value::Obj(p)),
+        ("required", Value::Arr(required.iter().map(|r| (*r).into()).collect())),
+    ])
+}
+
+/// (name, description, JSON Schema) for every tool.
+pub fn specs() -> Vec<(&'static str, &'static str, Value)> {
+    vec![
+        ("read", "Read a text file. Returns numbered lines.",
+            schema(&[("path", "string", "File path, relative to the workspace or absolute"), ("offset", "integer", "First line, 1-based"), ("limit", "integer", "Max lines (default 2000)")], &["path"])),
+        ("write", "Create or overwrite a file with the given content.",
+            schema(&[("path", "string", "File path"), ("content", "string", "Full file content")], &["path", "content"])),
+        ("edit", "Replace one exact, unique occurrence of old_text with new_text in a file.",
+            schema(&[("path", "string", "File path"), ("old_text", "string", "Exact text to replace; must occur once"), ("new_text", "string", "Replacement")], &["path", "old_text", "new_text"])),
+        ("bash", "Run a shell command (sh on Linux/macOS/Termux, cmd.exe on Windows) in the workspace.",
+            schema(&[("command", "string", "Command line"), ("timeout_s", "integer", "Timeout in seconds (default 120)")], &["command"])),
+        ("grep", "Find lines containing a literal string in a file or folder (recursive).",
+            schema(&[("pattern", "string", "Literal text to find"), ("path", "string", "File or folder (default: workspace)")], &["pattern"])),
+        ("ls", "List one folder: names (folders end in /) and file sizes.",
+            schema(&[("path", "string", "Folder (default: workspace)")], &[])),
+        ("find", "Find files by glob. * and ? stay within one folder name, ** crosses folders. A pattern without / matches file names anywhere.",
+            schema(&[("pattern", "string", "Glob, e.g. *.rs or src/**/mod.rs"), ("path", "string", "Folder to search (default: workspace)")], &["pattern"])),
+        ("plan", "Replace your task plan. Keep exactly one step in_progress while working.",
+            obj([
+                ("type", "object".into()),
+                ("properties", obj([("items", obj([
+                    ("type", "array".into()),
+                    ("description", "Steps in order".into()),
+                    ("items", schema(&[("step", "string", "Short step"), ("status", "string", "pending | in_progress | completed")], &["step", "status"])),
+                ]))])),
+                ("required", Value::Arr(vec!["items".into()])),
+            ])),
+        ("recall", "Recall scoped, budgeted, freshness-checked project memory.",
+            schema(&[
+                ("path", "string", "Optional file or folder path to seed ranking"),
+                ("topic", "string", "Optional topic keyword"),
+                ("query", "string", "Optional natural-language or symbol query"),
+                ("section", "string", "Optional .pmd section name"),
+                ("budget", "integer", "Optional token budget cap"),
+            ], &[])),
+        ("memory_write", "Write a verified project memory module (.pmd) with file:line pointers.",
+            schema(&[
+                ("id", "string", "Module id ([a-zA-Z0-9_-]{1,64})"),
+                ("topic", "string", "Short module topic"),
+                ("covers", "string", "Comma-separated covered paths"),
+                ("content", "string", "Full .pmd text with ## sections and file:line pointers"),
+            ], &["id", "topic", "content"])),
+        ("local_model", "Delegate a self-contained subtask (summarization, extraction, boilerplate, quick check) to the local GPU model.",
+            schema(&[
+                ("prompt", "string", "Self-contained prompt and context for the local model"),
+                ("system", "string", "Optional system instruction for the local model"),
+            ], &["prompt"])),
+        ("persona_memory", "Add, patch, or remove durable cross-project facts in MIND.md or USER.md (declarative facts only, never imperative rules).",
+            schema(&[
+                ("action", "string", "add | patch | remove"),
+                ("target", "string", "mind | user"),
+                ("content", "string", "New declarative fact text (required for add/patch; optional [domain=X conf=0.85] prefix)"),
+                ("old_text", "string", "Unique substring identifying the entry to patch/remove"),
+            ], &["action", "target"])),
+        ("skill_manage", "Create, patch, attach reference files to, or remove a reusable skill in ~/.prdt/skills/.",
+            schema(&[
+                ("action", "string", "create | patch | write_file | remove"),
+                ("name", "string", "Lowercase-hyphenated skill name"),
+                ("content", "string", "Full SKILL.md (create), replacement text (patch), or file content (write_file)"),
+                ("old_text", "string", "Exact unique text to replace when action=patch"),
+                ("file_path", "string", "Relative path under references/, templates/, or scripts/ when action=write_file"),
+            ], &["action", "name"])),
+        ("session_search", "Search past local JSONL session transcripts in ~/.prdt/sessions/ offline.",
+            schema(&[
+                ("query", "string", "Keywords to search across previous conversations"),
+                ("limit", "integer", "Max matching sessions to return (default 5)"),
+            ], &["query"])),
+    ]
+}
+
+/// Tools that `[tools] extra = false` turns off.
+pub const EXTRA_TOOLS: [&str; 3] = ["ls", "find", "plan"];
+
+/// Glob match on '/'-separated paths: `*`, `?` stay in one segment, `**` spans segments.
+/// ASCII case-insensitive (Windows file names).
+pub fn glob_match(pat: &str, path: &str) -> bool {
+    let p = pat.as_bytes();
+    let s = path.as_bytes();
+    let stride = s.len() + 1;
+    let mut memo = vec![0u8; (p.len() + 1) * stride];
+
+    fn m(p: &[u8], s: &[u8], pi: usize, si: usize, stride: usize, memo: &mut [u8]) -> bool {
+        let key = pi * stride + si;
+        match memo[key] {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        let ans = match p.get(pi) {
+            None => si == s.len(),
+            Some(b'*') if p.get(pi + 1) == Some(&b'*') => {
+                if p.get(pi + 2) == Some(&b'/') {
+                    let next_p = pi + 3;
+                    m(p, s, next_p, si, stride, memo)
+                        || (si..s.len()).any(|i| s[i] == b'/' && m(p, s, next_p, i + 1, stride, memo))
+                } else {
+                    let next_p = pi + 2;
+                    (si..=s.len()).any(|i| m(p, s, next_p, i, stride, memo))
+                }
+            }
+            Some(b'*') => {
+                let mut hit = false;
+                for i in si..=s.len() {
+                    if m(p, s, pi + 1, i, stride, memo) {
+                        hit = true;
+                        break;
+                    }
+                    if i < s.len() && s[i] == b'/' {
+                        break;
+                    }
+                }
+                hit
+            }
+            Some(b'?') => si < s.len() && s[si] != b'/' && m(p, s, pi + 1, si + 1, stride, memo),
+            Some(c) => si < s.len() && s[si].eq_ignore_ascii_case(c) && m(p, s, pi + 1, si + 1, stride, memo),
+        };
+        memo[key] = if ans { 2 } else { 1 };
+        ans
+    }
+
+    m(p, s, 0, 0, stride, &mut memo)
+}
+
+const MAX_LIST: usize = 500;
+
+/// Sorted children of `dir` for recursive walks. Symlinks and junctions are left out:
+/// following them would leave the workspace without a permission check, or loop.
+fn walk_entries(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let mut v: Vec<PathBuf> = rd.flatten().filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink())).map(|e| e.path()).collect();
+    v.sort();
+    v
+}
+
+fn find(base: &Path, dir: &Path, pat: &str, by_name: bool, hits: &mut Vec<String>) {
+    for e in walk_entries(dir) {
+        if hits.len() > MAX_LIST {
+            return;
+        }
+        let name = e.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(name, ".git" | "target" | "node_modules") {
+            continue;
+        }
+        let rel = e.strip_prefix(base).map(show).unwrap_or_default().replace('\\', "/");
+        if glob_match(pat, if by_name { name } else { &rel }) {
+            hits.push(if e.is_dir() { format!("{rel}/") } else { rel });
+        }
+        if e.is_dir() {
+            find(base, &e, pat, by_name, hits);
+        }
+    }
+}
+
+fn arg<'a>(a: &'a Value, k: &str) -> Result<&'a str, String> {
+    a.get(k).and_then(|v| v.as_str()).ok_or_else(|| format!("missing string argument '{k}'"))
+}
+
+fn int_arg(a: &Value, k: &str, default: i64) -> i64 {
+    a.get(k).and_then(|v| v.as_int()).unwrap_or(default)
+}
+
+/// Run one tool. `Err` text goes back to the model as an error result.
+pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
+    if args.as_obj().is_none() {
+        return Err("arguments must be a JSON object".into());
+    }
+    match name {
+        "recall" | "memory_write" => {
+            ctx.check(name, &ctx.root, name)?;
+            match &ctx.memory_handler {
+                Some(h) => h(name, args),
+                None => Err("project memory is disabled ([memory] enabled = false)".into()),
+            }
+        }
+        "local_model" => {
+            ctx.check(name, &ctx.root, name)?;
+            let prompt = arg(args, "prompt")?;
+            let system = args.get("system").and_then(|v| v.as_str());
+            match &ctx.local_model_handler {
+                Some(h) => h(prompt, system),
+                None => Err("local_model delegation is unavailable (no local engine configured)".into()),
+            }
+        }
+        "persona_memory" | "skill_manage" | "session_search" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let target = args.get("target").or_else(|| args.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+            let summary = if action.is_empty() { name.to_string() } else { format!("{name} {action} {target}").trim().to_string() };
+            ctx.check(name, &ctx.root, &summary)?;
+            match &ctx.learning_handler {
+                Some(h) => h(name, args),
+                None => Err(format!("{name} handler is not active in this mode")),
+            }
+        }
+        "read" => {
+            let p = ctx.resolve(arg(args, "path")?)?;
+            ctx.check("read", &p, &format!("read {}", show(&p)))?;
+            let text = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", show(&p)))?;
+            let offset = int_arg(args, "offset", 1).max(1) as usize;
+            let limit = int_arg(args, "limit", 2000).clamp(1, 2000) as usize;
+            let out: Vec<String> = text.lines().enumerate().skip(offset - 1).take(limit).map(|(i, l)| format!("{}\t{l}", i + 1)).collect();
+            Ok(if out.is_empty() { "(empty)".into() } else { out.join("\n") })
+        }
+        "write" => {
+            let p = ctx.resolve(arg(args, "path")?)?;
+            let content = arg(args, "content")?;
+            ctx.check("write", &p, &format!("write {}", show(&p)))?;
+            if let Some(dir) = p.parent() {
+                fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", show(dir)))?;
+            }
+            fs::write(&p, content).map_err(|e| format!("{}: {e}", show(&p)))?;
+            Ok(format!("wrote {} bytes to {}", content.len(), show(&p)))
+        }
+        "edit" => {
+            let p = ctx.resolve(arg(args, "path")?)?;
+            let (old, new) = (arg(args, "old_text")?, arg(args, "new_text")?);
+            ctx.check("edit", &p, &format!("edit {}", show(&p)))?;
+            if old.is_empty() {
+                return Err("old_text is empty".into());
+            }
+            let text = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", show(&p)))?;
+            match text.matches(old).count() {
+                1 => {
+                    fs::write(&p, text.replacen(old, new, 1)).map_err(|e| format!("{}: {e}", show(&p)))?;
+                    Ok(format!("edited {}", show(&p)))
+                }
+                0 => Err(format!("old_text not found in {}", show(&p))),
+                n => Err(format!("old_text occurs {n} times in {}; add context to make it unique", show(&p))),
+            }
+        }
+        "bash" => {
+            let cmd = arg(args, "command")?;
+            ctx.check_cmd("bash", &ctx.root, &format!("run: {cmd}"), Some(cmd))?;
+            bash(ctx, cmd, int_arg(args, "timeout_s", 120).clamp(1, 3600) as u64)
+        }
+        "grep" => {
+            let pat = arg(args, "pattern")?;
+            let p = ctx.resolve(args.get("path").and_then(|v| v.as_str()).unwrap_or("."))?;
+            ctx.check("grep", &p, &format!("grep {}", show(&p)))?;
+            if pat.is_empty() {
+                return Err("pattern is empty".into());
+            }
+            let mut hits = Vec::new();
+            grep(&ctx.root, &p, pat, ctx.protect_secrets && ctx.mode != Mode::Yolo, &mut hits);
+            Ok(if hits.is_empty() { "no matches".into() } else { hits.join("\n") })
+        }
+        "ls" => {
+            let p = ctx.resolve(args.get("path").and_then(|v| v.as_str()).unwrap_or("."))?;
+            ctx.check("ls", &p, &format!("ls {}", show(&p)))?;
+            let rd = fs::read_dir(&p).map_err(|e| format!("{}: {e}", show(&p)))?;
+            let mut rows: Vec<String> = rd
+                .flatten()
+                .map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    match e.metadata() {
+                        Ok(m) if m.is_dir() => format!("{name}/"),
+                        Ok(m) => format!("{name}\t{}", m.len()),
+                        Err(_) => name,
+                    }
+                })
+                .collect();
+            rows.sort();
+            let n = rows.len();
+            rows.truncate(MAX_LIST);
+            if n > MAX_LIST {
+                rows.push(format!("({} more not shown)", n - MAX_LIST));
+            }
+            Ok(if rows.is_empty() { "(empty folder)".into() } else { rows.join("\n") })
+        }
+        "find" => {
+            let pat = arg(args, "pattern")?.replace('\\', "/");
+            let p = ctx.resolve(args.get("path").and_then(|v| v.as_str()).unwrap_or("."))?;
+            ctx.check("find", &p, &format!("find {}", show(&p)))?;
+            if pat.is_empty() || pat.len() > 200 {
+                return Err("pattern must be 1-200 characters".into());
+            }
+            let mut hits = Vec::new();
+            find(&p, &p, &pat, !pat.contains('/'), &mut hits);
+            if hits.len() > MAX_LIST {
+                hits.truncate(MAX_LIST);
+                hits.push(format!("(stopped at {MAX_LIST} matches)"));
+            }
+            Ok(if hits.is_empty() { "no matches".into() } else { hits.join("\n") })
+        }
+        "plan" => {
+            let items = args.get("items").and_then(|v| v.as_arr()).ok_or("missing array argument 'items'")?;
+            let mut plan = Vec::new();
+            for it in items {
+                let step = arg(it, "step")?.to_string();
+                let status = arg(it, "status")?.to_string();
+                if !matches!(status.as_str(), "pending" | "in_progress" | "completed") {
+                    return Err(format!("bad status '{status}' (pending, in_progress, completed)"));
+                }
+                plan.push((step, status));
+            }
+            let text = plan
+                .iter()
+                .map(|(s, st)| format!("{} {s}", match st.as_str() { "completed" => "[x]", "in_progress" => "[>]", _ => "[ ]" }))
+                .collect::<Vec<_>>()
+                .join("\n");
+            *ctx.plan.borrow_mut() = plan;
+            Ok(if text.is_empty() { "(plan cleared)".into() } else { text })
+        }
+        other => Err(format!("unknown tool '{other}'")),
+    }
+}
+
+const MAX_OUT: usize = 30_000;
+/// Removed from the environment of every bash command.
+pub const SECRET_VARS: [&str; 5] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "NVIDIA_API_KEY", "NIM_API_KEY"];
+const MAX_HITS: usize = 200;
+
+fn grep(root: &Path, p: &Path, pat: &str, skip_secrets: bool, hits: &mut Vec<String>) {
+    if hits.len() >= MAX_HITS {
+        return;
+    }
+    if p.is_dir() {
+        for e in walk_entries(p) {
+            let skip = matches!(e.file_name().and_then(|n| n.to_str()), Some(".git" | "target" | "node_modules")) || (skip_secrets && is_secret_file(&e));
+            if !skip {
+                grep(root, &e, pat, skip_secrets, hits);
+            }
+        }
+    } else if let Ok(text) = fs::read_to_string(p) {
+        let rel = p.strip_prefix(root).map(show).unwrap_or_else(|_| show(p));
+        for (i, line) in text.lines().enumerate() {
+            if line.contains(pat) {
+                hits.push(format!("{rel}:{}: {}", i + 1, line.chars().take(300).collect::<String>()));
+                if hits.len() >= MAX_HITS {
+                    hits.push(format!("(stopped at {MAX_HITS} matches)"));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn bash(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<String, String> {
+    #[cfg(windows)]
+    let mut c = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd");
+        c.arg("/C").raw_arg(cmd); // raw: cmd.exe does its own parsing
+        c
+    };
+    #[cfg(not(windows))]
+    let mut c = {
+        use std::os::unix::process::CommandExt;
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(cmd);
+        c.process_group(0);
+        c
+    };
+    // Commands the model runs must never see the cloud keys.
+    for var in &ctx.secret_vars {
+        c.env_remove(var);
+    }
+    let mut child = c
+        .current_dir(&ctx.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn failed: {e}"))?;
+    const MAX_PIPE_BYTES: usize = 2 * 1024 * 1024;
+    let drain = |r: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut clipped = false;
+            if let Some(mut r) = r {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match r.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let avail = MAX_PIPE_BYTES.saturating_sub(buf.len());
+                            if avail > 0 {
+                                let take = n.min(avail);
+                                buf.extend_from_slice(&chunk[..take]);
+                                if take < n {
+                                    clipped = true;
+                                }
+                            } else {
+                                clipped = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if clipped {
+                buf.extend_from_slice(b"\n...[output exceeded 2 MB pipe cap]");
+            }
+            buf
+        })
+    };
+    let out_t = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let err_t = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break Some(s);
+        }
+        if start.elapsed() > Duration::from_secs(timeout_s) {
+            // Kill the whole tree: grandchildren would otherwise hold the pipes open past the timeout.
+            #[cfg(windows)]
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &child.id().to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            #[cfg(unix)]
+            unsafe {
+                extern "C" {
+                    fn kill(pid: i32, sig: i32) -> i32;
+                }
+                let _ = kill(-(child.id() as i32), 9);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut out = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned();
+    let err = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).into_owned();
+    if !err.is_empty() {
+        out.push_str(if out.is_empty() { "" } else { "\n" });
+        out.push_str(&err);
+    }
+    let head = match status {
+        Some(s) => format!("exit code {}", s.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into())),
+        None => format!("timed out after {timeout_s}s"),
+    };
+    if out.chars().count() > MAX_OUT {
+        let _ = fs::create_dir_all(&ctx.scratch);
+        let f = ctx.scratch.join(format!("bash-{}.txt", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
+        let saved = fs::write(&f, &out).is_ok();
+        let chars: Vec<char> = out.chars().collect();
+        let half = MAX_OUT / 2;
+        let cut: String = chars[..half].iter().chain(['\n', '…', '\n'].iter()).chain(chars[chars.len() - half..].iter()).collect();
+        let note = if saved { format!("full output: {}", show(&f)) } else { "full output not saved".into() };
+        return Ok(format!("{head} (output truncated, {note})\n{cut}"));
+    }
+    Ok(format!("{head}\n{out}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = super::test_scratch_dir(name);
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn ctx(name: &str, mode: Mode) -> Ctx {
+        let d = scratch(name);
+        Ctx::new(&d, mode, d.join(".scratch"), Box::new(|_| false)).unwrap()
+    }
+
+    fn a(json: &str) -> Value {
+        pjson::parse(json).unwrap()
+    }
+
+    #[test]
+    fn permission_table() {
+        use AccessLevel as A;
+        use Decision::*;
+        use PermissionMode as P;
+        assert_eq!(decide_combined(P::Plan, A::Strict, "read", true, None), Allow);
+        assert_eq!(decide_combined(P::Plan, A::Strict, "read", false, None), Ask);
+        assert_eq!(decide_combined(P::Plan, A::Auto, "write", true, None), Deny);
+        assert_eq!(decide_combined(P::Plan, A::Auto, "bash", true, Some("ls")), Deny);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "edit", true, None), Allow);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "write", false, None), Deny);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "bash", true, Some("cargo build")), Ask);
+        assert_eq!(decide_combined(P::Auto, A::Full, "write", false, None), Allow);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "nope", true, None), Deny);
+    }
+
+    #[test]
+    fn write_edit_read_grep() {
+        let c = ctx("wer", Mode::WorkspaceWrite);
+        run(&c, "write", &a(r#"{"path":"sub/a.txt","content":"one\ntwo\ntwo\n"}"#)).unwrap();
+        assert!(run(&c, "edit", &a(r#"{"path":"sub/a.txt","old_text":"two","new_text":"2"}"#)).unwrap_err().contains("occurs 2 times"));
+        run(&c, "edit", &a(r#"{"path":"sub/a.txt","old_text":"one","new_text":"1"}"#)).unwrap();
+        assert_eq!(run(&c, "read", &a(r#"{"path":"sub/a.txt","offset":1,"limit":2}"#)).unwrap(), "1\t1\n2\ttwo");
+        let g = run(&c, "grep", &a(r#"{"pattern":"two"}"#)).unwrap();
+        assert!(g.contains("a.txt:2: two") && g.contains("a.txt:3: two"), "{g}");
+    }
+
+    #[test]
+    fn escapes_and_modes_are_denied() {
+        let c = ctx("deny", Mode::WorkspaceWrite);
+        let e = run(&c, "write", &a(r#"{"path":"../outside.txt","content":"x"}"#)).unwrap_err();
+        assert!(e.starts_with("denied"), "{e}");
+        assert!(!c.root.parent().unwrap().join("outside.txt").exists());
+        // headless approval says no
+        assert!(run(&c, "bash", &a(r#"{"command":"echo hi"}"#)).unwrap_err().starts_with("denied"));
+        let ro = ctx("ro", Mode::ReadOnly);
+        assert!(run(&ro, "write", &a(r#"{"path":"a.txt","content":"x"}"#)).unwrap_err().starts_with("denied"));
+        assert!(run(&ro, "read", &a(r#"{"path":"x"}"#)).is_err());
+        assert!(run(&ro, "read", &a(r#""not an object""#)).unwrap_err().contains("JSON object"));
+    }
+
+    #[test]
+    fn glob_rules() {
+        assert!(glob_match("*.rs", "main.rs"));
+        assert!(glob_match("*.RS", "main.rs"));
+        assert!(!glob_match("*.rs", "src/main.rs"));
+        assert!(glob_match("src/**/mod.rs", "src/mod.rs"));
+        assert!(glob_match("src/**/mod.rs", "src/a/b/mod.rs"));
+        assert!(!glob_match("src/*/mod.rs", "src/a/b/mod.rs"));
+        assert!(glob_match("**", "a/b/c"));
+        assert!(glob_match("a?c", "abc") && !glob_match("a?c", "a/c"));
+    }
+
+    #[test]
+    fn ls_find_plan() {
+        let c = ctx("lsfind", Mode::ReadOnly);
+        fs::create_dir_all(c.root.join("src/deep")).unwrap();
+        fs::write(c.root.join("src/deep/mod.rs"), "x").unwrap();
+        fs::write(c.root.join("top.rs"), "abc").unwrap();
+        fs::create_dir_all(c.root.join("target")).unwrap();
+        fs::write(c.root.join("target/skip.rs"), "").unwrap();
+        assert_eq!(run(&c, "ls", &a("{}")).unwrap(), "src/\ntarget/\ntop.rs\t3");
+        assert_eq!(run(&c, "find", &a(r#"{"pattern":"*.rs"}"#)).unwrap(), "src/deep/mod.rs\ntop.rs");
+        assert_eq!(run(&c, "find", &a(r#"{"pattern":"src/**/*.rs"}"#)).unwrap(), "src/deep/mod.rs");
+        // outside the workspace needs approval; headless says no
+        assert!(run(&c, "ls", &a(r#"{"path":".."}"#)).unwrap_err().starts_with("denied"));
+        for i in 0..(MAX_LIST + 5) {
+            fs::write(c.root.join(format!("f{i}.txt")), "").unwrap();
+        }
+        assert!(run(&c, "find", &a(r#"{"pattern":"*.txt"}"#)).unwrap().ends_with("(stopped at 500 matches)"));
+        assert!(run(&c, "ls", &a("{}")).unwrap().contains("more not shown"));
+        let p = run(&c, "plan", &a(r#"{"items":[{"step":"look","status":"completed"},{"step":"fix","status":"in_progress"}]}"#)).unwrap();
+        assert_eq!(p, "[x] look\n[>] fix");
+        assert_eq!(c.plan.borrow().len(), 2);
+        assert!(run(&c, "plan", &a(r#"{"items":[{"step":"x","status":"done"}]}"#)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn walks_do_not_follow_junctions() {
+        let target = scratch("junction-target");
+        fs::write(target.join("secret.txt"), "SECRETWORD").unwrap();
+        let c = ctx("junction", Mode::ReadOnly);
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(c.root.join("inside"))
+            .arg(&target)
+            .stdout(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            eprintln!("mklink /J failed; skipping");
+            return;
+        }
+        assert_eq!(run(&c, "find", &a(r#"{"pattern":"*.txt"}"#)).unwrap(), "no matches");
+        assert_eq!(run(&c, "grep", &a(r#"{"pattern":"SECRETWORD"}"#)).unwrap(), "no matches");
+        // naming the junction directly resolves outside the root: needs approval, headless says no
+        assert!(run(&c, "grep", &a(r#"{"pattern":"SECRETWORD","path":"inside"}"#)).unwrap_err().starts_with("denied"));
+    }
+
+    #[test]
+    fn key_files_need_approval() {
+        assert!(is_secret_file(Path::new(".env")) && is_secret_file(Path::new("a/.ENV.local")));
+        assert!(is_secret_file(Path::new("id_rsa.pub")) && is_secret_file(Path::new("server.pem")));
+        assert!(!is_secret_file(Path::new(".env.example")) && !is_secret_file(Path::new("main.rs")));
+        assert!(is_secret_file(Path::new("prod.env")) && is_secret_file(Path::new("x.PEM::$DATA")) && is_secret_file(Path::new("x.pem. .")));
+        let c = ctx("secrets", Mode::WorkspaceWrite);
+        fs::write(c.root.join(".env"), "API=TOPSECRET").unwrap();
+        fs::write(c.root.join("ok.txt"), "TOPSECRET in a normal file").unwrap();
+        // headless approval says no
+        assert!(run(&c, "read", &a(r#"{"path":".env"}"#)).unwrap_err().starts_with("denied"));
+        assert!(run(&c, "edit", &a(r#"{"path":".env","old_text":"API","new_text":"X"}"#)).unwrap_err().starts_with("denied"));
+        assert!(run(&c, "grep", &a(r#"{"pattern":"TOPSECRET","path":".env"}"#)).unwrap_err().starts_with("denied"));
+        assert_eq!(run(&c, "grep", &a(r#"{"pattern":"TOPSECRET"}"#)).unwrap(), "ok.txt:1: TOPSECRET in a normal file");
+        // Windows name tricks that open the same file
+        fs::write(c.root.join("x.pem"), "TOPSECRET").unwrap();
+        for p in [r#"x.pem::$DATA"#, "x.pem.", "X.PEM"] {
+            let r = run(&c, "read", &a(&format!(r#"{{"path":"{p}"}}"#)));
+            assert!(r.as_ref().is_err_and(|e| e.starts_with("denied")) || r.as_ref().is_err_and(|e| !e.contains("TOPSECRET")), "{p}: {r:?}");
+        }
+        // the flag off: old behaviour
+        let mut off = ctx("secrets-off", Mode::ReadOnly);
+        off.protect_secrets = false;
+        fs::write(off.root.join(".env"), "API=TOPSECRET").unwrap();
+        assert!(run(&off, "read", &a(r#"{"path":".env"}"#)).unwrap().contains("TOPSECRET"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dangling_link_is_not_followed() {
+        let outside = scratch("dangling-outside");
+        let c = ctx("dangling", Mode::WorkspaceWrite);
+        let target = outside.join("planted.txt");
+        // File symlinks need Developer Mode or admin; skip when Windows says no.
+        if std::os::windows::fs::symlink_file(&target, c.root.join("link.txt")).is_err() {
+            eprintln!("symlink_file not allowed; skipping");
+            return;
+        }
+        let e = run(&c, "write", &a(r#"{"path":"link.txt","content":"x"}"#)).unwrap_err();
+        assert!(e.contains("link target is missing"), "{e}");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn custom_secret_vars_are_scrubbed() {
+        let mut c = ctx("scrub", Mode::Yolo);
+        c.secret_vars.push("MY_PROXY_KEY".into());
+        std::env::set_var("MY_PROXY_KEY", "LEAKCHECK-custom");
+        #[cfg(windows)]
+        let out = run(&c, "bash", &a(r#"{"command":"echo [%MY_PROXY_KEY%]"}"#)).unwrap();
+        #[cfg(not(windows))]
+        let out = run(&c, "bash", &a(r#"{"command":"echo [$MY_PROXY_KEY]"}"#)).unwrap();
+        std::env::remove_var("MY_PROXY_KEY");
+        assert!(!out.contains("LEAKCHECK"), "{out}");
+    }
+
+    #[test]
+    fn bash_runs_in_yolo_and_times_out() {
+        let c = ctx("bash", Mode::Yolo);
+        let out = run(&c, "bash", &a(r#"{"command":"echo hello"}"#)).unwrap();
+        assert!(out.starts_with("exit code 0") && out.contains("hello"), "{out}");
+        // Keys set for the CLI must not reach commands.
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-LEAKCHECK-123");
+        #[cfg(windows)]
+        let leak = run(&c, "bash", &a(r#"{"command":"echo [%ANTHROPIC_API_KEY%]"}"#)).unwrap();
+        #[cfg(not(windows))]
+        let leak = run(&c, "bash", &a(r#"{"command":"echo [$ANTHROPIC_API_KEY]"}"#)).unwrap();
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        assert!(!leak.contains("LEAKCHECK"), "{leak}");
+        #[cfg(windows)]
+        {
+            let t = run(&c, "bash", &a(r#"{"command":"ping -n 5 127.0.0.1 >NUL","timeout_s":1}"#)).unwrap();
+            assert!(t.starts_with("timed out"), "{t}");
+        }
+    }
+
+    #[test]
+    fn local_model_tool_dispatches_and_nvidia_key_scrubbed() {
+        let mut c = ctx("local-model", Mode::Yolo);
+        c.local_model_handler = Some(Box::new(|prompt, sys| {
+            Ok(format!("sys={} prompt={}", sys.unwrap_or("none"), prompt))
+        }));
+        let out = run(&c, "local_model", &a(r#"{"prompt":"summarize","system":"be terse"}"#)).unwrap();
+        assert_eq!(out, "sys=be terse prompt=summarize");
+
+        std::env::set_var("NVIDIA_API_KEY", "nvapi-LEAKCHECK-999");
+        #[cfg(windows)]
+        let leak = run(&c, "bash", &a(r#"{"command":"echo [%NVIDIA_API_KEY%]"}"#)).unwrap();
+        #[cfg(not(windows))]
+        let leak = run(&c, "bash", &a(r#"{"command":"echo [$NVIDIA_API_KEY]"}"#)).unwrap();
+        std::env::remove_var("NVIDIA_API_KEY");
+        assert!(!leak.contains("LEAKCHECK"), "{leak}");
+    }
+
+    #[test]
+    fn multi_workspace_supports_16_plus_folders_and_blocks_unattached() {
+        let base = scratch("multi-ws");
+        let primary = base.join("ws0");
+        fs::create_dir_all(&primary).unwrap();
+        let mut c = Ctx::new(&primary, Mode::WorkspaceWrite, base.join(".s"), Box::new(|_| false)).unwrap();
+
+        let mut extra_dirs = Vec::new();
+        for i in 1..=16 {
+            let d = base.join(format!("ws{i}"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("note.txt"), format!("folder-{i}")).unwrap();
+            let canon_d = c.add_root(&d).unwrap();
+            extra_dirs.push(canon_d);
+        }
+        assert_eq!(c.roots.len(), 17);
+
+        for (idx, d) in extra_dirs.iter().enumerate() {
+            let f = d.join("note.txt");
+            assert!(c.is_inside(&f));
+            let content = run(&c, "read", &a(&format!(r#"{{"path":"{}"}}"#, show(&f).replace('\\', "\\\\")))).unwrap();
+            assert!(content.contains(&format!("folder-{}", idx + 1)));
+        }
+
+        let unattached = base.join("outside-17");
+        fs::create_dir_all(&unattached).unwrap();
+        let out_file = unattached.join("x.txt");
+        fs::write(&out_file, "secret").unwrap();
+        assert!(!c.is_inside(&out_file));
+        assert!(run(&c, "write", &a(&format!(r#"{{"path":"{}","content":"no"}}"#, show(&out_file).replace('\\', "\\\\")))).is_err());
+    }
+
+    #[test]
+    fn glob_match_does_not_hang_on_repeated_wildcards() {
+        let pat = "*a*a*a*a*a*a*a*a*a*b";
+        let name = "a".repeat(45);
+        assert!(!glob_match(pat, &name));
+        assert!(glob_match(pat, &format!("{name}b")));
+    }
+
+    #[test]
+    fn orthogonal_permissions_and_access_levels() {
+        use AccessLevel as A;
+        use Decision::*;
+        use PermissionMode as P;
+
+        // Plan denies all writes/bash even under Full access
+        assert_eq!(decide_combined(P::Plan, A::Full, "read", true, None), Allow);
+        assert_eq!(decide_combined(P::Plan, A::Full, "write", true, None), Deny);
+        assert_eq!(decide_combined(P::Plan, A::Full, "bash", true, Some("ls")), Deny);
+
+        // Strict access asks even under AcceptEdits / Auto permissions
+        assert_eq!(decide_combined(P::AcceptEdits, A::Strict, "write", true, None), Ask);
+        assert_eq!(decide_combined(P::Auto, A::Strict, "bash", true, Some("ls")), Ask);
+
+        // Auto access auto-allows safe read-only commands and asks for chaining, file reads, or writes
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "bash", true, Some("ls")), Allow);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "bash", true, Some("git status")), Allow);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "bash", true, Some("git diff HEAD~1")), Allow);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "bash", true, Some("ls && rm -rf .")), Ask);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "bash", true, Some("cat .env")), Ask);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "bash", true, Some("cargo test")), Ask);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "bash", true, Some("rg --pre sh x")), Ask);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "bash", true, Some("find . -okdir sh ;")), Ask);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "bash", true, Some("git diff --output=out.txt")), Ask);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "bash", true, Some("git branch --delete tmp")), Ask);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "bash", true, Some("peridot memory record")), Ask);
+
+        // Manual asks even under Auto access
+        assert_eq!(decide_combined(P::Manual, A::Auto, "write", true, None), Ask);
+        assert_eq!(decide_combined(P::Manual, A::Auto, "bash", true, Some("ls")), Ask);
+
+        // Auto + Full unlocks all
+        assert_eq!(decide_combined(P::Auto, A::Full, "write", false, None), Allow);
+        assert_eq!(decide_combined(P::Auto, A::Full, "bash", true, Some("rm -rf x")), Allow);
+    }
+}
