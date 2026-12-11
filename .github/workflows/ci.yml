@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  test:
+    name: Build & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+          - os: ubuntu-latest
+          - os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify zero external crates.io dependencies
+        shell: python
+        run: |
+          import pathlib, re, sys
+          lock = pathlib.Path("Cargo.lock").read_text(encoding="utf-8")
+          if re.search(r"^(source|checksum)\s*=", lock, re.MULTILINE):
+              sys.exit("Cargo.lock contains external crate dependencies")
+          for toml_path in [pathlib.Path("Cargo.toml"), *pathlib.Path("crates").glob("*/Cargo.toml")]:
+              in_deps = False
+              for raw in toml_path.read_text(encoding="utf-8").splitlines():
+                  line = raw.split("#", 1)[0].strip()
+                  if not line:
+                      continue
+                  if line.startswith("["):
+                      in_deps = line.endswith("dependencies]")
+                      continue
+                  if in_deps and "path =" not in line.replace(" ", ""):
+                      sys.exit(f"Non-path dependency in {toml_path}: {line}")
+
+      - name: Set isolated scratch env (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          echo "PERIDOT_HOME=${{ runner.temp }}\prdt-home" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "PERIDOT_TEST_SCRATCH=${{ runner.temp }}\pcli-tests" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Set isolated scratch env (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          echo "PERIDOT_HOME=${RUNNER_TEMP}/prdt-home" >> "$GITHUB_ENV"
+          echo "PERIDOT_TEST_SCRATCH=${RUNNER_TEMP}/pcli-tests" >> "$GITHUB_ENV"
+
+      - name: Check PowerShell scripts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "scripts/install.ps1"),
+            [ref]$null,
+            [ref]$errors
+          )
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+
+      - name: Check POSIX shell scripts
+        if: runner.os != 'Windows'
+        shell: bash
+        run: sh -n scripts/install.sh scripts/termux-demo.sh
+
+      - name: Run offline workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
