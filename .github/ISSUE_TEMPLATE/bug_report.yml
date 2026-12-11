@@ -1,0 +1,78 @@
+name: Bug Report
+description: Report a crash, incorrect tool behavior, TUI rendering issue, or regression in Peridot CLI.
+title: "[Bug]: "
+labels:
+  - bug
+  - triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue in Peridot CLI. Please do not include API keys, private file contents, or sensitive paths.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Clear description of what happened.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: OS and Environment
+      options:
+        - Windows (PowerShell / Windows Terminal)
+        - Linux
+        - macOS
+        - Android Termux
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Peridot CLI Version
+      description: Output of `peridot --version` or commit hash.
+      placeholder: "peridot 0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: provider_mode
+    attributes:
+      label: Provider / Model Mode
+      options:
+        - Local (llama-server / GGUF)
+        - Cloud API (OpenAI / Anthropic / Gemini / NVIDIA NIM)
+        - Offline / Both
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal commands, flags, or interactive inputs needed to trigger the bug.
+      placeholder: |
+        1. Run `peridot ...`
+        2. Enter `...`
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Behavior
+      description: What you expected to happen and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: "`peridot doctor` Output"
+      description: Optional diagnostic output. Redact any personal directories or environment details before posting.
+      render: text
