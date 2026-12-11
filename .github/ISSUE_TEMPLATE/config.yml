@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability
+    url: https://github.com/uncoalesced/PeridotCLI/blob/main/SECURITY.md
+    about: Report security issues privately instead of opening a public issue.
+  - name: Privacy Policy
+    url: https://github.com/uncoalesced/PeridotCLI/blob/main/PRIVACY.md
+    about: Review how local mode, cloud providers, and zero-telemetry guarantees work.
+  - name: Contributing Guide
+    url: https://github.com/uncoalesced/PeridotCLI/blob/main/CONTRIBUTING.md
+    about: Build instructions, coding rules, and verification requirements.
