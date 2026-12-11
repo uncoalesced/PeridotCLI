@@ -1,0 +1,15 @@
+# Peridot CLI workspace. No crates.io dependencies: builds offline.
+[workspace]
+resolver = "2"
+members = ["crates/json", "crates/llm", "crates/tools", "crates/agent", "crates/pcli", "crates/pmem", "crates/pmem-mcp"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
