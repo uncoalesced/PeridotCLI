@@ -1,0 +1,9 @@
+[package]
+name = "llm"
+description = "Provider layer: local OpenAI-compatible engines over loopback, Anthropic, OpenAI and Gemini via curl.exe."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pjson = { path = "../json" }
