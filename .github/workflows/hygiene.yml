@@ -1,0 +1,101 @@
+name: Repo Hygiene
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Skills, Offline Deps & Docs Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate skills, offline invariants, and required docs
+        shell: python
+        run: |
+          import pathlib, re, sys
+
+          required_docs = [
+              "README.md",
+              "LICENSE",
+              "SECURITY.md",
+              "PRIVACY.md",
+              "CONTRIBUTING.md",
+              "CODE_OF_CONDUCT.md",
+              "ACCESSIBILITY.md",
+          ]
+          missing = [p for p in required_docs if not pathlib.Path(p).is_file()]
+          if missing:
+              sys.exit(f"Missing required documentation files: {missing}")
+
+          lock = pathlib.Path("Cargo.lock").read_text(encoding="utf-8")
+          if re.search(r"^(source|checksum)\s*=", lock, re.MULTILINE):
+              sys.exit("Cargo.lock must not contain external crates.io dependencies")
+
+          for toml_path in [pathlib.Path("Cargo.toml"), *pathlib.Path("crates").glob("*/Cargo.toml")]:
+              in_deps = False
+              for raw in toml_path.read_text(encoding="utf-8").splitlines():
+                  line = raw.split("#", 1)[0].strip()
+                  if not line:
+                      continue
+                  if line.startswith("["):
+                      in_deps = line.endswith("dependencies]")
+                      continue
+                  if in_deps and "path=" not in line.replace(" ", ""):
+                      sys.exit(f"External dependency found in {toml_path}: {line}")
+
+          secret_re = re.compile(
+              r"(sk-ant-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+          )
+          leaked_brand_re = re.compile(
+              r"(Anthropic's official|Claude Code|Antigravity)",
+              re.IGNORECASE,
+          )
+
+          skills = sorted(pathlib.Path("skills").glob("*/SKILL.md"))
+          if not skills:
+              sys.exit("No bundled skills found under skills/*/SKILL.md")
+
+          failures = []
+          for skill_md in skills:
+              try:
+                  text = skill_md.read_text(encoding="utf-8")
+              except UnicodeDecodeError as exc:
+                  failures.append(f"{skill_md}: invalid UTF-8 ({exc})")
+                  continue
+
+              if not text.startswith("---"):
+                  failures.append(f"{skill_md}: missing YAML frontmatter")
+                  continue
+
+              parts = text.split("---", 2)
+              if len(parts) < 3:
+                  failures.append(f"{skill_md}: unterminated YAML frontmatter")
+                  continue
+
+              fm = parts[1]
+              if not re.search(r"^name:\s*\S+", fm, re.MULTILINE):
+                  failures.append(f"{skill_md}: missing frontmatter 'name'")
+              if not re.search(r"^description:\s*.+", fm, re.MULTILINE):
+                  failures.append(f"{skill_md}: missing frontmatter 'description'")
+
+              if secret_re.search(text):
+                  failures.append(f"{skill_md}: secret-shaped token detected")
+              if leaked_brand_re.search(text):
+                  failures.append(f"{skill_md}: leaked third-party branding detected")
+
+          if failures:
+              for err in failures:
+                  print(err, file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Validated {len(required_docs)} docs, Cargo workspace offline invariant, and {len(skills)} skills.")
