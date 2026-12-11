@@ -1,0 +1,17 @@
+[package]
+name = "pcli"
+description = "The `peridot` binary."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "peridot"
+path = "src/main.rs"
+
+[dependencies]
+pjson = { path = "../json" }
+llm = { path = "../llm" }
+tools = { path = "../tools" }
+agent = { path = "../agent" }
+pmem = { path = "../pmem" }
