@@ -738,7 +738,7 @@ fn print_banner(
         "  {}{}{} · {} skills · / commands · shift+tab perm · exit{}",
         p.muted, primary, ws_suffix, skills_count, p.reset
     );
-    let mut lines_below_row3: i16 = (6 - GEM_CORE_ROW_OFFSET) + 3;
+    let mut lines_below_row3: i16 = (7 - GEM_CORE_ROW_OFFSET) + 3;
     if let Some((is_err, msg)) = status_notice {
         if is_err {
             println!("  {}[warn]{} {}", p.error, p.reset, term_safe(msg));
@@ -1279,17 +1279,25 @@ fn read_interactive_input(
     render(&ed, popup_idx, popup_dismissed, hint.as_deref(), dock, &mut drawn_popup_rows);
 
     let mut events = Vec::new();
+    let blink_interval = std::time::Duration::from_millis(1750);
+    let mut next_blink = std::time::Instant::now() + blink_interval;
     loop {
         events.clear();
-        let wait_ms = if gem_pos.is_some() { Some(1750) } else { None };
-        if !guard.wait_or_read(wait_ms, &mut events) {
+        let wait_ms = if gem_pos.is_some() {
+            let rem = next_blink.saturating_duration_since(std::time::Instant::now());
+            Some(rem.as_millis().max(1).min(u32::MAX as u128) as u32)
+        } else {
+            None
+        };
+        let got_input = guard.wait_or_read(wait_ms, &mut events);
+        if gem_pos.is_some() && (!got_input || std::time::Instant::now() >= next_blink) {
             *blink_star = !*blink_star;
             if let Some(pos) = *gem_pos {
                 platform_console::write_gem_core_char(pos, *blink_star, p);
             }
-            continue;
+            next_blink = std::time::Instant::now() + blink_interval;
         }
-        if events.is_empty() {
+        if !got_input || events.is_empty() {
             continue;
         }
 
