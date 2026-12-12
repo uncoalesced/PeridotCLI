@@ -1,5 +1,5 @@
 // Engineered by uncoalesced
-//! Interactive terminal UI: faceted Peridot ASCII gem (1750ms core blink), bottom-docked or inline prompt,
+//! Interactive terminal UI: faceted Peridot ASCII gem (1000ms core blink), bottom-docked or inline prompt,
 //! upward/inline live `/`, `/model`, `/effort`, `/permissions`, `/access` popups, Shift+Tab permission cycling,
 //! full Ctrl+ editing/clipboard, persistent themes, and multi-workspace support.
 
@@ -527,7 +527,7 @@ mod platform_console {
         }
     }
 
-    pub fn write_gem_core_char(pos: (i16, i16), blink_star: bool, _p: crate::theme::Palette) {
+    pub fn write_gem_core_char(pos: (i16, i16), blink_star: bool, p: crate::theme::Palette) {
         unsafe {
             let h = GetStdHandle(STD_OUTPUT_HANDLE);
             if h == 0 || h == -1 {
@@ -549,9 +549,19 @@ mod platform_console {
             if existing != ('●' as u16) && existing != ('*' as u16) {
                 return;
             }
-            let ch: u16 = if blink_star { '*' as u16 } else { '●' as u16 };
+            let ch = if blink_star { '*' } else { '●' };
+            if !p.reset.is_empty() {
+                let vp_row = coord.y - info.sr_window.top + 1;
+                let vp_col = coord.x - info.sr_window.left + 1;
+                if vp_row >= 1 && vp_col >= 1 {
+                    print!("\x1b7\x1b[{vp_row};{vp_col}H{}{ch}{}\x1b8", p.gem_core, p.reset);
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    return;
+                }
+            }
+            let ch_u16: u16 = ch as u16;
             let mut written = 0u32;
-            let _ = WriteConsoleOutputCharacterW(h, &ch, 1, coord, &mut written);
+            let _ = WriteConsoleOutputCharacterW(h, &ch_u16, 1, coord, &mut written);
         }
     }
 
@@ -714,7 +724,12 @@ fn print_banner(
     let gem = theme::peridot_gem_lines(false, p);
     let ver = format!("SOVEREIGN KERNEL v{} · ENGINEERED BY UNCOALESCED", env!("CARGO_PKG_VERSION"));
     println!();
+    let mut win_gem_y: Option<i16> = None;
     for row in 0..7 {
+        if cfg!(windows) && row == GEM_CORE_ROW_OFFSET as usize {
+            let _ = io::stdout().flush();
+            win_gem_y = platform_console::current_cursor_pos().map(|(_, y)| y);
+        }
         let right = if row < 6 {
             format!("{}{}{}{}", p.bold, p.accent, ASCII_LOGO[row], p.reset)
         } else {
@@ -753,7 +768,11 @@ fn print_banner(
     platform_console::current_cursor_pos().and_then(|(_, cur_y)| {
         let y = cur_y - lines_below_row3;
         if cfg!(windows) {
-            Some((2 + GEM_CORE_COL_OFFSET, y))
+            let exact_y = match win_gem_y {
+                Some(wy) if cur_y - wy >= lines_below_row3 => wy,
+                _ => y,
+            };
+            Some((2 + GEM_CORE_COL_OFFSET, exact_y))
         } else if y >= 1 {
             Some((1 + 2 + GEM_CORE_COL_OFFSET, y))
         } else {
@@ -1279,7 +1298,7 @@ fn read_interactive_input(
     render(&ed, popup_idx, popup_dismissed, hint.as_deref(), dock, &mut drawn_popup_rows);
 
     let mut events = Vec::new();
-    let blink_interval = std::time::Duration::from_millis(1750);
+    let blink_interval = std::time::Duration::from_millis(1000);
     let mut next_blink = std::time::Instant::now() + blink_interval;
     loop {
         events.clear();
