@@ -1,9 +1,14 @@
 [package]
-name = "llm"
+name = "peridot-llm"
 description = "Provider layer: local OpenAI-compatible engines over loopback, Anthropic, OpenAI and Gemini via curl.exe."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "llm"
 
 [dependencies]
-pjson = { path = "../json" }
+pjson = { package = "peridot-pjson", version = "0.1.0", path = "../json" }
