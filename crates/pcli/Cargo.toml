@@ -1,17 +1,19 @@
 [package]
-name = "pcli"
+name = "peridot-cli"
 description = "The `peridot` binary."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "peridot"
 path = "src/main.rs"
 
 [dependencies]
-pjson = { path = "../json" }
-llm = { path = "../llm" }
-tools = { path = "../tools" }
-agent = { path = "../agent" }
-pmem = { path = "../pmem" }
+pjson = { package = "peridot-pjson", version = "0.1.0", path = "../json" }
+llm = { package = "peridot-llm", version = "0.1.0", path = "../llm" }
+tools = { package = "peridot-tools", version = "0.1.0", path = "../tools" }
+agent = { package = "peridot-agent-core", version = "0.1.0", path = "../agent" }
+pmem = { package = "peridot-pmem", version = "0.1.0", path = "../pmem" }
