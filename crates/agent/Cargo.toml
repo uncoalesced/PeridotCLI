@@ -1,11 +1,16 @@
 [package]
-name = "agent"
+name = "peridot-agent-core"
 description = "Agent loop: model, tool calls, permission checks, results, repeat."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "agent"
 
 [dependencies]
-pjson = { path = "../json" }
-llm = { path = "../llm" }
-tools = { path = "../tools" }
+pjson = { package = "peridot-pjson", version = "0.1.0", path = "../json" }
+llm = { package = "peridot-llm", version = "0.1.0", path = "../llm" }
+tools = { package = "peridot-tools", version = "0.1.0", path = "../tools" }
