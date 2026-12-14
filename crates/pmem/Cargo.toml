@@ -1,9 +1,15 @@
 [package]
-name = "pmem"
+name = "peridot-pmem"
+description = "BM25 project memory index and fact store used by the peridot CLI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "pmem"
 
 [dependencies]
-pjson = { path = "../json" }
-tools = { path = "../tools" }
+pjson = { package = "peridot-pjson", version = "0.1.0", path = "../json" }
+tools = { package = "peridot-tools", version = "0.1.0", path = "../tools" }
