@@ -183,7 +183,7 @@ mod imp {
     extern "C" {
         fn isatty(fd: i32) -> i32;
         fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
-        fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
+        fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
         fn ioctl(fd: i32, request: IoctlReq, ...) -> i32;
     }
 
@@ -517,14 +517,14 @@ mod imp {
 
     pub fn read_key_raw() -> Option<UnixKey> {
         let mut buf = [0u8; 32];
-        let n = unsafe { read(STDIN_FD, buf.as_mut_ptr(), 1) };
+        let n = unsafe { read(STDIN_FD, buf.as_mut_ptr().cast(), 1) };
         if n <= 0 {
             return None;
         }
         let mut len = 1usize;
         if buf[0] == 0x1b {
             while len < buf.len() && wait_for_input(Some(25)) {
-                let k = unsafe { read(STDIN_FD, buf.as_mut_ptr().add(len), 1) };
+                let k = unsafe { read(STDIN_FD, buf.as_mut_ptr().add(len).cast(), 1) };
                 if k <= 0 {
                     break;
                 }
@@ -547,7 +547,7 @@ mod imp {
                 4
             };
             while len < need && wait_for_input(Some(25)) {
-                let k = unsafe { read(STDIN_FD, buf.as_mut_ptr().add(len), 1) };
+                let k = unsafe { read(STDIN_FD, buf.as_mut_ptr().add(len).cast(), 1) };
                 if k <= 0 {
                     break;
                 }
@@ -565,7 +565,7 @@ mod imp {
         let mut resp = Vec::new();
         while resp.len() < 32 && wait_for_input(Some(80)) {
             let mut b = 0u8;
-            let n = unsafe { read(STDIN_FD, &mut b, 1) };
+            let n = unsafe { read(STDIN_FD, (&mut b as *mut u8).cast(), 1) };
             if n <= 0 {
                 break;
             }
