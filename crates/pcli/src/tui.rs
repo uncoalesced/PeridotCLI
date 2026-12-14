@@ -3071,6 +3071,8 @@ mod tests {
         sanitize_history_on_provider_switch(&mut h, "anthropic", "gemini");
         assert!(h.iter().all(|m| !matches!(m, Message::Assistant { raw: Some(_), .. })));
 
+        // Backslash paths only parse as paths on Windows.
+        #[cfg(windows)]
         assert_eq!(
             extract_skill_name_from_path(r"E:\Peridot CLI\skills\pmem-recall\SKILL.md", Path::new(r"E:\Other")),
             Some("pmem-recall".into())
