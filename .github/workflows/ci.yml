@@ -50,7 +50,7 @@ jobs:
                   if line.startswith("["):
                       in_deps = line.endswith("dependencies]")
                       continue
-                  if in_deps and "path =" not in line.replace(" ", ""):
+                  if in_deps and "path=" not in line.replace(" ", ""):
                       sys.exit(f"Non-path dependency in {toml_path}: {line}")
 
       - name: Set isolated scratch env (Windows)
