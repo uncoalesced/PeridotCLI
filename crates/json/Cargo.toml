@@ -1,9 +1,12 @@
 [package]
-name = "pjson"
+name = "peridot-pjson"
 description = "Minimal JSON value, parser and writer (ported from Peridot rust/crates/peridot-planner/src/json.rs)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [lib]
+name = "pjson"
 path = "src/lib.rs"
