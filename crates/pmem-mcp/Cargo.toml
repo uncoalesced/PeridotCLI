@@ -1,9 +1,16 @@
 [package]
-name = "pmem-mcp"
+name = "peridot-pmem-mcp"
+description = "MCP server exposing peridot project memory (pmem)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "pmem-mcp"
+path = "src/main.rs"
 
 [dependencies]
-pmem = { path = "../pmem" }
-pjson = { path = "../json" }
+pmem = { package = "peridot-pmem", version = "0.1.0", path = "../pmem" }
+pjson = { package = "peridot-pjson", version = "0.1.0", path = "../json" }
