@@ -1,9 +1,14 @@
 [package]
-name = "tools"
+name = "peridot-tools"
 description = "read / write / edit / bash / grep tools and permission modes."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "tools"
 
 [dependencies]
-pjson = { path = "../json" }
+pjson = { package = "peridot-pjson", version = "0.1.0", path = "../json" }
