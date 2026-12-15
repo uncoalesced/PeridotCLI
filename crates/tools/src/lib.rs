@@ -140,14 +140,25 @@ pub fn is_safe_readonly_command(cmd: &str) -> bool {
         .to_ascii_lowercase();
     let bin = bin.strip_suffix(".exe").unwrap_or(&bin);
     match bin {
-        "ls" | "dir" | "pwd" | "whoami" | "uname" | "wc" | "tree" | "stat" | "file" | "which" | "where" => true,
+        // No `tree`: `tree -o <file>` writes anywhere.
+        "ls" | "dir" | "pwd" | "whoami" | "uname" | "wc" | "stat" | "file" | "which" | "where" => true,
         "git" => {
             let sub = parts.get(1).copied().unwrap_or("");
             let allowed_sub = matches!(sub, "status" | "diff" | "log" | "show" | "rev-parse" | "branch");
+            // Outside a repo, or with --no-index, `git diff a b` reads any two files on disk.
+            let outside_path = |p: &str| {
+                p.starts_with(['/', '\\', '~'])
+                    || p == ".."
+                    || p.contains("../")
+                    || p.contains("..\\")
+                    || p.as_bytes().get(1) == Some(&b':')
+            };
             let unsafe_flag = parts[1..].iter().any(|p| {
                 *p == "--output"
                     || p.starts_with("--output=")
                     || *p == "--ext-diff"
+                    || *p == "--no-index"
+                    || outside_path(p)
                     || *p == "-c"
                     || p.starts_with("-c")
                     || matches!(
@@ -314,6 +325,18 @@ pub fn resolve_normalized(p: &Path) -> Result<PathBuf, String> {
     Ok(out)
 }
 
+/// True for paths inside a `.git` folder. Git runs commands named in `.git/config`
+/// (`core.fsmonitor`, `diff.external`) and `.git/hooks`, so a free write there is a free shell.
+pub fn is_git_internal(p: &Path) -> bool {
+    p.components().any(|c| match c {
+        Component::Normal(s) => s
+            .to_str()
+            .map(|n| n.split(':').next().unwrap_or("").trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
+            .unwrap_or(false),
+        _ => false,
+    })
+}
+
 pub fn is_secret_file(p: &Path) -> bool {
     let Some(name) = p.file_name().and_then(|n| n.to_str()) else { return false };
     // Windows opens `x.pem::$DATA` and `x.pem.` as `x.pem`: drop the stream part and trailing dots/spaces.
@@ -414,6 +437,19 @@ impl Ctx {
         if self.protect_secrets && d == Decision::Allow && !full_yolo && is_secret_file(path) {
             d = Decision::Ask;
         }
+        // Writes into .git would let the model turn an auto-allowed `git status` into any command.
+        if d == Decision::Allow && !full_yolo && matches!(tool, "write" | "edit") && is_git_internal(path) {
+            d = Decision::Ask;
+        }
+        // Without its own .git, git takes model-written HEAD/config/objects at the root as a
+        // bare repo (core.worktree + core.fsmonitor), which no `.git` path rule can see.
+        let runs_git = bash_cmd
+            .and_then(|c| c.split_whitespace().next())
+            .and_then(|b| Path::new(b).file_stem()?.to_str())
+            .is_some_and(|b| b.eq_ignore_ascii_case("git"));
+        if d == Decision::Allow && !full_yolo && tool == "bash" && runs_git && !path.join(".git").exists() {
+            d = Decision::Ask;
+        }
         let ok = match d {
             Decision::Allow => true,
             Decision::Ask => (self.approve)(what),
@@ -486,7 +522,20 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .unwrap_or_default()
         .subsec_nanos();
     let tmp_path = path.with_file_name(format!("{file_name}.tmp.{pid}.{nanos}"));
+    // The swap gives the file the temp file's mode: carry the old one over (Unix exec bit),
+    // and refuse a read-only target the way a plain write would.
+    // shortcut: explicit Windows ACLs on the old file are not copied (inherited ones are); use ReplaceFileW if that matters.
+    let old_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    if old_perms.as_ref().is_some_and(|p| p.readonly()) {
+        return Err(format!("{}: file is read-only", show(path)));
+    }
     fs::write(&tmp_path, bytes).map_err(|e| format!("{}: {e}", show(&tmp_path)))?;
+    if let Some(perms) = old_perms {
+        if let Err(e) = fs::set_permissions(&tmp_path, perms) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("{}: {e}", show(&tmp_path)));
+        }
+    }
     #[cfg(windows)]
     {
         if let Err(e) = replace_file_windows(&tmp_path, path) {
@@ -712,20 +761,22 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
         "read" => {
             let p = ctx.resolve(arg(args, "path")?)?;
             ctx.check("read", &p, &format!("read {}", show(&p)))?;
-            let text = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", show(&p)))?;
             let offset = int_arg(args, "offset", 1).max(1) as usize;
             let limit = int_arg(args, "limit", 2000).clamp(1, 2000) as usize;
-            let out: Vec<String> = text.lines().enumerate().skip(offset - 1).take(limit).map(|(i, l)| format!("{}\t{l}", i + 1)).collect();
+            // Line by line: a multi-GB log costs only the lines shown, not the whole file.
+            let f = fs::File::open(&p).map_err(|e| format!("{}: {e}", show(&p)))?;
+            let mut out = Vec::new();
+            for (i, line) in std::io::BufRead::lines(std::io::BufReader::new(f)).enumerate().skip(offset - 1).take(limit) {
+                out.push(format!("{}\t{}", i + 1, line.map_err(|e| format!("{}: {e}", show(&p)))?));
+            }
             Ok(if out.is_empty() { "(empty)".into() } else { out.join("\n") })
         }
         "write" => {
             let p = ctx.resolve(arg(args, "path")?)?;
             let content = arg(args, "content")?;
             ctx.check("write", &p, &format!("write {}", show(&p)))?;
-            if let Some(dir) = p.parent() {
-                fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", show(dir)))?;
-            }
-            fs::write(&p, content).map_err(|e| format!("{}: {e}", show(&p)))?;
+            // Temp file + swap: an interrupted write never leaves the old file empty.
+            write_atomic(&p, content.as_bytes())?;
             Ok(format!("wrote {} bytes to {}", content.len(), show(&p)))
         }
         "edit" => {
@@ -738,7 +789,7 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
             let text = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", show(&p)))?;
             match text.matches(old).count() {
                 1 => {
-                    fs::write(&p, text.replacen(old, new, 1)).map_err(|e| format!("{}: {e}", show(&p)))?;
+                    write_atomic(&p, text.replacen(old, new, 1).as_bytes())?;
                     Ok(format!("edited {}", show(&p)))
                 }
                 0 => Err(format!("old_text not found in {}", show(&p))),
@@ -1205,6 +1256,75 @@ mod tests {
         fs::write(&out_file, "secret").unwrap();
         assert!(!c.is_inside(&out_file));
         assert!(run(&c, "write", &a(&format!(r#"{{"path":"{}","content":"no"}}"#, show(&out_file).replace('\\', "\\\\")))).is_err());
+    }
+
+    #[test]
+    fn git_internals_need_approval_and_shell_allowlist_is_tight() {
+        let c = ctx("gitcfg", Mode::WorkspaceWrite);
+        fs::create_dir_all(c.root.join(".git")).unwrap();
+        fs::write(c.root.join(".git/config"), "[core]\n").unwrap();
+        // headless approval says no
+        for p in [".git/config", ".GIT/config", ".git./config", ".git/hooks/pre-commit"] {
+            let e = run(&c, "write", &a(&format!(r#"{{"path":"{p}","content":"[core]\n\tfsmonitor = evil\n"}}"#))).unwrap_err();
+            assert!(e.starts_with("denied"), "{p}: {e}");
+        }
+        assert!(run(&c, "edit", &a(r#"{"path":".git/config","old_text":"[core]","new_text":"x"}"#)).unwrap_err().starts_with("denied"));
+        assert_eq!(fs::read_to_string(c.root.join(".git/config")).unwrap(), "[core]\n");
+        // ordinary files and look-alikes still go through
+        run(&c, "write", &a(r#"{"path":".github/x.yml","content":"ok"}"#)).unwrap();
+        run(&c, "write", &a(r#"{"path":"my.git/x","content":"ok"}"#)).unwrap();
+
+        assert!(!is_safe_readonly_command("tree -o out.txt"));
+        assert!(!is_safe_readonly_command("git diff --no-index a b"));
+        assert!(!is_safe_readonly_command("git diff /etc/passwd /dev/null"));
+        assert!(!is_safe_readonly_command("git diff ~/.ssh/id_rsa x"));
+        assert!(!is_safe_readonly_command("git diff ../outside.txt x"));
+        assert!(!is_safe_readonly_command(r"git diff C:\Users\x\.ssh\id_rsa x"));
+        assert!(is_safe_readonly_command("git log main..feature"));
+        assert!(is_safe_readonly_command("git diff HEAD~1"));
+        // global options before the subcommand (-c, -C, --git-dir=, --exec-path=) never auto-run
+        for cmd in ["git -c core.fsmonitor=calc status", "git -C sub status", "git --git-dir=sub status",
+                    "git --exec-path=x status", "git diff --output=C:/x", "git log --output=out.txt"] {
+            assert!(!is_safe_readonly_command(cmd), "{cmd}");
+        }
+        // auto-allowed git only where the root has its own .git (else a written bare repo is used)
+        assert!(c.check_cmd("bash", &c.root, "run", Some("git status")).is_ok());
+        let bare = ctx("gitbare", Mode::WorkspaceWrite);
+        assert!(bare.check_cmd("bash", &bare.root, "run", Some("git status")).unwrap_err().starts_with("denied"));
+        assert!(bare.check_cmd("bash", &bare.root, "run", Some("ls")).is_ok());
+    }
+
+    #[test]
+    fn write_and_edit_are_atomic_and_keep_mode() {
+        let c = ctx("atomic", Mode::WorkspaceWrite);
+        run(&c, "write", &a(r#"{"path":"run.sh","content":"echo one\n"}"#)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(c.root.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        run(&c, "edit", &a(r#"{"path":"run.sh","old_text":"one","new_text":"two"}"#)).unwrap();
+        assert_eq!(fs::read_to_string(c.root.join("run.sh")).unwrap(), "echo two\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(c.root.join("run.sh")).unwrap().permissions().mode() & 0o777, 0o755);
+        }
+        let leftovers: Vec<_> = fs::read_dir(&c.root).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".tmp.")).collect();
+        assert!(leftovers.is_empty());
+        // read-only files are refused, as a plain write would be
+        let mut ro = fs::metadata(c.root.join("run.sh")).unwrap().permissions();
+        ro.set_readonly(true);
+        fs::set_permissions(c.root.join("run.sh"), ro.clone()).unwrap();
+        assert!(run(&c, "write", &a(r#"{"path":"run.sh","content":"x"}"#)).is_err());
+        #[allow(clippy::permissions_set_readonly_false)] // test cleanup: temp dir only
+        ro.set_readonly(false);
+        fs::set_permissions(c.root.join("run.sh"), ro).unwrap();
+        // read streams lines and honours offset/limit past the end
+        let big: String = (1..=5000).map(|i| format!("line{i}\n")).collect();
+        run(&c, "write", &a(&format!(r#"{{"path":"big.txt","content":"{}"}}"#, big.replace('\n', "\\n")))).unwrap();
+        assert_eq!(run(&c, "read", &a(r#"{"path":"big.txt","offset":4999,"limit":5}"#)).unwrap(), "4999\tline4999\n5000\tline5000");
+        assert_eq!(run(&c, "read", &a(r#"{"path":"big.txt","offset":9000}"#)).unwrap(), "(empty)");
     }
 
     #[test]
