@@ -1,6 +1,7 @@
 // Engineered by uncoalesced
 //! `peridot` binary: interactive terminal UI (`peridot`), `setup`, `doctor`, `config`, `skills`, `exec`, `sessions`, `memory`.
 
+mod arena;
 mod engine;
 mod home;
 mod orchestrate;
@@ -26,6 +27,7 @@ peridot skills [list | install <owner/repo | https://github.com/...>]
 peridot workspace [list | add <dir> | remove <dir>]
 peridot exec [options] <prompt | ->
 peridot run <graph.json | -> [--cd DIR] [--max-concurrency N] [--json]
+peridot arena --models <spec1;spec2> [--cd DIR] [--allow-dirty] [--apply] [--timeout-s N] [--max-turns N] [--json] <prompt | ->
 peridot verify [--strict] [--json] [--cd DIR]
 peridot sessions
 peridot trace <id> [--timeline] [--export [file|-]] [--json]
@@ -1330,6 +1332,30 @@ fn main() -> ExitCode {
             }
         },
         Some("run") => match run_cmd(&argv[1..], &cwd) {
+            Ok((code, out, json)) => {
+                if !out.is_empty() {
+                    if json {
+                        println!("{out}");
+                    } else {
+                        println!("{}", term_safe(&out));
+                    }
+                }
+                if code == 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(code as u8)
+                }
+            }
+            Err((json, msg)) => {
+                if json {
+                    println!("{}", pjson::dumps(&obj([("type", "error".into()), ("message", msg.as_str().into())])));
+                } else {
+                    eprintln!("peridot: {}", term_safe(&msg));
+                }
+                ExitCode::FAILURE
+            }
+        },
+        Some("arena") => match arena::arena_cmd(&argv[1..], &cwd) {
             Ok((code, out, json)) => {
                 if !out.is_empty() {
                     if json {
