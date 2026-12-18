@@ -963,6 +963,25 @@ pub struct BashOutput {
 
 static BASH_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Kill `child` and any descendant processes in its tree/process group, then wait for exit.
+pub fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let _ = kill(-(child.id() as i32), 9);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Execute a shell command in `ctx.root` with secret scrubbing and timeout tree-kill.
 pub fn bash_exec(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<BashOutput, String> {
     #[cfg(windows)]
@@ -1032,21 +1051,7 @@ pub fn bash_exec(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<BashOutput, Str
         }
         if wait_start.elapsed() > Duration::from_secs(timeout_s) {
             // Kill the whole tree: grandchildren would otherwise hold the pipes open past the timeout.
-            #[cfg(windows)]
-            let _ = Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &child.id().to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            #[cfg(unix)]
-            unsafe {
-                extern "C" {
-                    fn kill(pid: i32, sig: i32) -> i32;
-                }
-                let _ = kill(-(child.id() as i32), 9);
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_tree(&mut child);
             break None;
         }
         std::thread::sleep(Duration::from_millis(50));

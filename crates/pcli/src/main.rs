@@ -3,6 +3,7 @@
 
 mod engine;
 mod home;
+mod orchestrate;
 mod setup;
 mod term_unix;
 mod theme;
@@ -24,6 +25,7 @@ peridot doctor                 verify .prdt layout, local engine, keys, and zero
 peridot skills [list | install <owner/repo | https://github.com/...>]
 peridot workspace [list | add <dir> | remove <dir>]
 peridot exec [options] <prompt | ->
+peridot run <graph.json | -> [--cd DIR] [--max-concurrency N] [--json]
 peridot verify [--strict] [--json] [--cd DIR]
 peridot sessions
 peridot memory [--help] [init|index|recall|focus|query|trace|record|ingest|build|compact|live|status|verify|export|import]
@@ -38,8 +40,9 @@ peridot memory [--help] [init|index|recall|focus|query|trace|record|ingest|build
   --resume ID      continue session ID; ID@eN branches from entry eN
   --max-turns N    default 20
   --max-tokens N   default 16000
+  --no-delegate    disable subagent/local_model delegation tools (exec)
   --verify         run verification gate before completing turns (exec and tui)
-  --json           print JSONL events instead of the final text (exec/verify)
+  --json           print JSONL events instead of the final text (exec/verify/run)
 
 Cloud keys come from NVIDIA_API_KEY (or NIM_API_KEY), ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY (or a provider's env_key).
 Home: ~/.prdt (%USERPROFILE%\\.prdt on Windows, or PERIDOT_HOME). Config: <prdt_home>/config.toml (or PERIDOT_CLI_CONFIG):
@@ -278,6 +281,7 @@ struct Args {
     resume: Option<String>,
     max_turns: usize,
     max_tokens: i64,
+    pub no_delegate: bool,
     verify: bool,
     json: bool,
     prompt: String,
@@ -311,6 +315,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             }
             "--max-turns" => a.max_turns = val(x)?.parse().map_err(|_| "--max-turns needs a number")?,
             "--max-tokens" => a.max_tokens = val(x)?.parse().map_err(|_| "--max-tokens needs a number")?,
+            "--no-delegate" => a.no_delegate = true,
             "--verify" => a.verify = true,
             "--json" => a.json = true,
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
@@ -375,6 +380,20 @@ pub(crate) fn build_tool_specs(
     }
     if !has_delegate {
         list.retain(|t| t.name != "delegate");
+    }
+    list
+}
+
+pub(crate) fn build_exec_tool_specs(
+    cfg: &BTreeMap<String, String>,
+    active_name: &str,
+    active_kind: &str,
+    active_model: Option<&str>,
+    no_delegate: bool,
+) -> Vec<llm::ToolSpec> {
+    let mut list = build_tool_specs(cfg, active_name, active_kind, active_model);
+    if no_delegate {
+        list.retain(|t| t.name != "local_model" && t.name != "delegate");
     }
     list
 }
@@ -521,6 +540,8 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
     };
 
     let mem_cfg = load_memory_config(&cfg);
+    let subagent_depth = orchestrate::current_subagent_depth();
+    let disable_delegation = a.no_delegate || subagent_depth >= 1;
     let has_delegate = engine::has_distinct_delegate_role(&cfg, &spec.name, &spec.kind, spec.model.as_deref());
     let on_delegate_fallback: Option<Box<dyn Fn(&str, &str, &str)>> = if json {
         Some(Box::new(|from, to, reason| {
@@ -534,7 +555,17 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
     } else {
         None
     };
-    wire_ctx_handlers(&mut ctx, &cfg, &mem_cfg, !is_local, has_delegate, None, on_delegate_fallback);
+    let enable_local_delegate = !is_local && !disable_delegation;
+    let enable_role_delegate = has_delegate && !disable_delegation;
+    wire_ctx_handlers(
+        &mut ctx,
+        &cfg,
+        &mem_cfg,
+        enable_local_delegate,
+        enable_role_delegate,
+        None,
+        on_delegate_fallback,
+    );
 
     if let Some(rest) = a.prompt.trim().strip_prefix("/memory") {
         let target = rest.trim();
@@ -578,7 +609,7 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
     save(&prompt);
     let mut messages = history;
     messages.push(prompt);
-    let tools_list = build_tool_specs(&cfg, &spec.name, &spec.kind, spec.model.as_deref());
+    let tools_list = build_exec_tool_specs(&cfg, &spec.name, &spec.kind, spec.model.as_deref(), disable_delegation);
     let eff_overrides = llm::effort::overrides_from_config(&cfg);
     let eff_profile = llm::effort::resolve_effort_profile(&spec.kind, spec.model.as_deref().unwrap_or(""), None, &eff_overrides);
     let req_effort = get("defaults.effort")
@@ -1020,6 +1051,85 @@ fn verify_cmd(argv: &[String], cwd: &Path) -> Result<(i32, String, bool), (bool,
     verify_cmd_with_cfg(argv, &cfg, cwd)
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RunArgs {
+    graph_src: String,
+    cd: Option<String>,
+    max_concurrency: Option<usize>,
+    json: bool,
+}
+
+fn parse_run_args(argv: &[String]) -> Result<RunArgs, String> {
+    let mut a = RunArgs::default();
+    let mut it = argv.iter();
+    while let Some(x) = it.next() {
+        let mut val = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
+        match x.as_str() {
+            "--cd" => a.cd = Some(val(x)?),
+            "--max-concurrency" => {
+                let n: usize = val(x)?
+                    .parse()
+                    .map_err(|_| "--max-concurrency needs a positive integer")?;
+                if n == 0 {
+                    return Err("--max-concurrency must be >= 1".into());
+                }
+                a.max_concurrency = Some(n);
+            }
+            "--json" => a.json = true,
+            "-" => {
+                if !a.graph_src.is_empty() {
+                    return Err("unexpected extra argument '-'".into());
+                }
+                a.graph_src = "-".into();
+            }
+            s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            s => {
+                if !a.graph_src.is_empty() {
+                    return Err(format!("unexpected extra argument '{s}'"));
+                }
+                a.graph_src = s.to_string();
+            }
+        }
+    }
+    if a.graph_src.is_empty() {
+        return Err("missing <graph.json | ->".into());
+    }
+    Ok(a)
+}
+
+fn run_cmd(argv: &[String], cwd: &Path) -> Result<(i32, String, bool), (bool, String)> {
+    let a = parse_run_args(argv).map_err(|e| (false, format!("{e}\n\n{USAGE}")))?;
+    let json = a.json;
+    let fail = |m: String| (json, m);
+
+    if orchestrate::current_subagent_depth() >= 1 {
+        return Err(fail("subagent recursion depth exceeded (max depth 1)".into()));
+    }
+
+    let raw = if a.graph_src == "-" {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s).map_err(|e| fail(e.to_string()))?;
+        s
+    } else {
+        std::fs::read_to_string(&a.graph_src).map_err(|e| fail(format!("{}: {e}", a.graph_src)))?
+    };
+
+    let parsed = pjson::parse(&raw).map_err(|e| fail(format!("invalid task graph JSON: {e}")))?;
+    let graph = orchestrate::TaskGraph::from_json(&parsed).map_err(fail)?;
+    let cfg = load_config();
+    let root = a.cd.map(PathBuf::from).unwrap_or_else(|| cwd.to_path_buf());
+    let spec = resolve_provider_spec(&cfg, None, None, None);
+    let max_c = orchestrate::resolve_max_concurrency(&cfg, a.max_concurrency, &graph, &spec.kind);
+    let res = orchestrate::run_graph(&graph, &root, &cfg, max_c, None).map_err(fail)?;
+    let code = if res.has_failures() { 1 } else { 0 };
+    let out = if json {
+        pjson::dumps(&res.to_json())
+    } else {
+        orchestrate::format_summary(&res)
+    };
+    Ok((code, out, json))
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -1061,6 +1171,30 @@ fn main() -> ExitCode {
         },
         Some("exec") => match exec(&argv[1..]) {
             Ok(()) => ExitCode::SUCCESS,
+            Err((json, msg)) => {
+                if json {
+                    println!("{}", pjson::dumps(&obj([("type", "error".into()), ("message", msg.as_str().into())])));
+                } else {
+                    eprintln!("peridot: {}", term_safe(&msg));
+                }
+                ExitCode::FAILURE
+            }
+        },
+        Some("run") => match run_cmd(&argv[1..], &cwd) {
+            Ok((code, out, json)) => {
+                if !out.is_empty() {
+                    if json {
+                        println!("{out}");
+                    } else {
+                        println!("{}", term_safe(&out));
+                    }
+                }
+                if code == 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(code as u8)
+                }
+            }
             Err((json, msg)) => {
                 if json {
                     println!("{}", pjson::dumps(&obj([("type", "error".into()), ("message", msg.as_str().into())])));
@@ -1347,6 +1481,33 @@ mod tests {
         let local_with_role = build_tool_specs(&cfg, "llama-server", "llama-server", None);
         assert!(!local_with_role.iter().any(|t| t.name == "local_model"));
         assert!(local_with_role.iter().any(|t| t.name == "delegate"));
+
+        // no_delegate strips both local_model and delegate
+        let exec_no_del = build_exec_tool_specs(&cfg, "anthropic", "anthropic", None, true);
+        assert!(!exec_no_del.iter().any(|t| t.name == "local_model"));
+        assert!(!exec_no_del.iter().any(|t| t.name == "delegate"));
+    }
+
+    #[test]
+    fn no_delegate_and_run_args_parsing() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let a = parse_args(&v(&["--no-delegate", "--mode", "read-only", "-"])).unwrap();
+        assert!(a.no_delegate);
+        assert_eq!(a.mode.as_deref(), Some("read-only"));
+        assert_eq!(a.prompt, "-");
+
+        let r = parse_run_args(&v(&["--cd", r"E:\Repo", "--max-concurrency", "3", "--json", "graph.json"])).unwrap();
+        assert_eq!(r.graph_src, "graph.json");
+        assert_eq!(r.cd.as_deref(), Some(r"E:\Repo"));
+        assert_eq!(r.max_concurrency, Some(3));
+        assert!(r.json);
+
+        let r_stdin = parse_run_args(&v(&["-", "--json"])).unwrap();
+        assert_eq!(r_stdin.graph_src, "-");
+        assert!(r_stdin.json);
+
+        assert!(parse_run_args(&v(&["--json"])).is_err());
+        assert!(parse_run_args(&v(&["--max-concurrency", "0", "-"])).is_err());
     }
 }
 
