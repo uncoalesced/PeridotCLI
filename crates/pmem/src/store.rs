@@ -1,6 +1,7 @@
 // Engineered by uncoalesced
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,6 +23,7 @@ pub struct LedgerEntry {
     pub status: String,
     pub updated_at: u64,
     pub content_sha256: String,
+    pub verified_commit: Option<String>,
 }
 
 pub fn read_ledger(mem_dir: &Path) -> Result<Vec<LedgerEntry>, String> {
@@ -57,6 +59,11 @@ impl LedgerEntry {
             let status = parts[4].to_string();
             let updated_at = parts[5].parse().unwrap_or(0);
             let content_sha256 = parts[6].to_string();
+            let verified_commit = parts
+                .get(7)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
 
             entries.push(LedgerEntry {
                 id,
@@ -66,6 +73,7 @@ impl LedgerEntry {
                 status,
                 updated_at,
                 content_sha256,
+                verified_commit,
             });
         }
         Ok(entries)
@@ -85,14 +93,15 @@ impl LedgerEntry {
         for e in entries {
             let covers_csv = sanitize(&e.covers.join(","));
             let line = format!(
-                "{}|{}|{}|{}|{}|{}|{}\n",
+                "{}|{}|{}|{}|{}|{}|{}|{}\n",
                 e.id,
                 sanitize(&e.topic),
                 covers_csv,
                 sanitize(&e.origin),
                 sanitize(&e.status),
                 e.updated_at,
-                e.content_sha256
+                e.content_sha256,
+                sanitize(e.verified_commit.as_deref().unwrap_or(""))
             );
             lines.push_str(&line);
         }
@@ -393,6 +402,109 @@ pub struct Fact {
     pub status: String,
     pub created_at: u64,
     pub supersedes: Option<String>,
+    pub certainty: String,
+    pub verified_commit: Option<String>,
+}
+
+pub fn normalize_certainty(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "verified" => "verified".into(),
+        "inferred" => "inferred".into(),
+        "user-decided" | "user_decided" => "user-decided".into(),
+        "temporary" => "temporary".into(),
+        "unclassified" => "unclassified".into(),
+        other if !other.is_empty() => other.to_string(),
+        _ => "unclassified".into(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEvent {
+    pub ts: u64,
+    pub target_id: String,
+    pub action: String,
+    pub origin: String,
+    pub commit: Option<String>,
+    pub prev_status: Option<String>,
+    pub new_status: Option<String>,
+    pub reason: String,
+}
+
+impl HistoryEvent {
+    pub fn to_json(&self) -> pjson::Value {
+        pjson::obj([
+            ("ts", (self.ts as i64).into()),
+            ("target_id", self.target_id.as_str().into()),
+            ("action", self.action.as_str().into()),
+            ("origin", self.origin.as_str().into()),
+            (
+                "commit",
+                self.commit.as_deref().map(pjson::Value::from).unwrap_or(pjson::Value::Null),
+            ),
+            (
+                "prev_status",
+                self.prev_status.as_deref().map(pjson::Value::from).unwrap_or(pjson::Value::Null),
+            ),
+            (
+                "new_status",
+                self.new_status.as_deref().map(pjson::Value::from).unwrap_or(pjson::Value::Null),
+            ),
+            ("reason", self.reason.as_str().into()),
+        ])
+    }
+
+    pub fn from_json(v: &pjson::Value) -> Result<Self, String> {
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let opt = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+        };
+        Ok(Self {
+            ts: v.get("ts").and_then(|x| x.as_int()).unwrap_or(0).max(0) as u64,
+            target_id: s("target_id"),
+            action: s("action"),
+            origin: s("origin"),
+            commit: opt("commit"),
+            prev_status: opt("prev_status"),
+            new_status: opt("new_status"),
+            reason: s("reason"),
+        })
+    }
+}
+
+pub fn append_history(mem_dir: &Path, ev: &HistoryEvent) -> Result<(), String> {
+    fs::create_dir_all(mem_dir).map_err(|e| e.to_string())?;
+    let path = mem_dir.join("history.jsonl");
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", tools::show(&path)))?;
+    writeln!(f, "{}", pjson::dumps(&ev.to_json())).map_err(|e| format!("{}: {e}", tools::show(&path)))
+}
+
+pub fn read_history(mem_dir: &Path) -> Result<Vec<HistoryEvent>, String> {
+    let path = mem_dir.join("history.jsonl");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Ok(val) = pjson::parse(t) {
+            if let Ok(ev) = HistoryEvent::from_json(&val) {
+                out.push(ev);
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl Fact {
@@ -433,6 +545,21 @@ impl Fact {
                     None => pjson::Value::Null,
                 },
             ),
+            (
+                "certainty",
+                if self.certainty.trim().is_empty() {
+                    "unclassified".into()
+                } else {
+                    self.certainty.as_str().into()
+                },
+            ),
+            (
+                "verified_commit",
+                match &self.verified_commit {
+                    Some(c) => c.as_str().into(),
+                    None => pjson::Value::Null,
+                },
+            ),
         ])
     }
 
@@ -458,6 +585,19 @@ impl Fact {
         };
         let created_at = v.get("created_at").and_then(|x| x.as_int()).unwrap_or(0).max(0) as u64;
         let supersedes = v.get("supersedes").and_then(|x| x.as_str()).map(|x| x.to_string());
+        let certainty = v
+            .get("certainty")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(normalize_certainty)
+            .unwrap_or_else(|| "unclassified".to_string());
+        let verified_commit = v
+            .get("verified_commit")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_string);
         Ok(Fact {
             id: s("id"),
             kind: s("kind"),
@@ -470,6 +610,8 @@ impl Fact {
             status: s("status"),
             created_at,
             supersedes,
+            certainty,
+            verified_commit,
         })
     }
 }
@@ -523,11 +665,35 @@ pub fn append_fact(mem_dir: &Path, mut fact: Fact, root: &Path) -> Result<Fact, 
         fact.id = format!("F{:03}", max_num + 1);
     }
 
-    // Mark superseded fact status = "superseded"
+    // Mark superseded fact status = "superseded" and collect history events
+    let mut superseded_events: Vec<HistoryEvent> = Vec::new();
+    let ts = now_secs();
+    let commit = fact
+        .verified_commit
+        .clone()
+        .or_else(|| crate::git::head_short(root));
+    fact.verified_commit = commit.clone();
+    if fact.certainty.trim().is_empty() {
+        fact.certainty = "inferred".to_string();
+    } else {
+        fact.certainty = normalize_certainty(&fact.certainty);
+    }
+
     if let Some(ref sup_id) = fact.supersedes {
         for f in &mut facts {
             if f.id == *sup_id {
+                let prev = f.status.clone();
                 f.status = "superseded".to_string();
+                superseded_events.push(HistoryEvent {
+                    ts,
+                    target_id: f.id.clone(),
+                    action: "superseded".into(),
+                    origin: fact.origin.clone(),
+                    commit: commit.clone(),
+                    prev_status: Some(prev),
+                    new_status: Some("superseded".into()),
+                    reason: format!("superseded by {}", fact.id),
+                });
             }
         }
     }
@@ -545,13 +711,29 @@ pub fn append_fact(mem_dir: &Path, mut fact: Fact, root: &Path) -> Result<Fact, 
         }
     }
 
-    fact.created_at = now_secs();
+    fact.created_at = ts;
     if fact.status.is_empty() {
         fact.status = "active".to_string();
     }
 
     facts.push(fact.clone());
     write_facts(mem_dir, &facts)?;
+    for ev in superseded_events {
+        let _ = append_history(mem_dir, &ev);
+    }
+    let _ = append_history(
+        mem_dir,
+        &HistoryEvent {
+            ts,
+            target_id: fact.id.clone(),
+            action: "record".into(),
+            origin: fact.origin.clone(),
+            commit,
+            prev_status: None,
+            new_status: Some(fact.status.clone()),
+            reason: fact.rationale.clone(),
+        },
+    );
     Ok(fact)
 }
 
@@ -646,6 +828,7 @@ mod tests {
             status: "active".to_string(),
             updated_at: 12345,
             content_sha256: "abc123sha".to_string(),
+            verified_commit: Some("dead123".to_string()),
         };
         LedgerEntry::upsert_ledger(scratch, entry.clone()).unwrap();
         let ledger = LedgerEntry::read_ledger(scratch).unwrap();
@@ -674,6 +857,7 @@ mod tests {
             status: "FRESH".to_string(),
             updated_at: 99,
             content_sha256: "deadbeef".to_string(),
+            verified_commit: None,
         };
         LedgerEntry::upsert_ledger(scratch, dirty_entry).unwrap();
         let after = LedgerEntry::read_ledger(scratch).unwrap();

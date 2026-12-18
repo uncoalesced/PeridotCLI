@@ -11,6 +11,25 @@ pub struct GitInfo {
     pub cochange: Vec<(String, String, f64)>,
 }
 
+/// Fast `git rev-parse --short HEAD` lookup without walking history.
+pub fn head_short(root: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 pub fn collect_git_info(root: &Path, max_commits: usize) -> GitInfo {
     let mut info = GitInfo::default();
 
