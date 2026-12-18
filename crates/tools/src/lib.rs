@@ -195,6 +195,25 @@ pub enum Decision {
     Deny,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionOutcome {
+    Allow,
+    AskYes,
+    AskNo,
+    Deny,
+}
+
+impl DecisionOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DecisionOutcome::Allow => "allow",
+            DecisionOutcome::AskYes => "ask_yes",
+            DecisionOutcome::AskNo => "ask_no",
+            DecisionOutcome::Deny => "deny",
+        }
+    }
+}
+
 /// Orthogonal `/permissions` + `/access` decision engine (stricter policy wins).
 pub fn decide_combined(
     perm: PermissionMode,
@@ -294,6 +313,10 @@ pub struct Ctx {
     pub learning_handler: Option<Box<dyn Fn(&str, &Value) -> Result<String, String>>>,
     /// Optional reversible file checkpoint store for `write` and `edit` tools.
     pub checkpoint: Option<Rc<checkpoint::CheckpointStore>>,
+    /// Optional hook invoked on every permission check with `(tool, what, outcome)`.
+    pub decision_hook: Option<Box<dyn Fn(&str, &str, DecisionOutcome)>>,
+    /// Exit code of the latest `bash` tool execution (cleared at the start of `tools::run`).
+    pub last_bash_exit_code: RefCell<Option<i32>>,
 }
 
     /// File names that usually hold keys or passwords. Templates like `.env.example` are not secret.
@@ -388,6 +411,8 @@ impl Ctx {
             learning_write_approval: true,
             learning_handler: None,
             checkpoint: None,
+            decision_hook: None,
+            last_bash_exit_code: RefCell::new(None),
         })
     }
 
@@ -465,11 +490,21 @@ impl Ctx {
         if d == Decision::Allow && !full_yolo && tool == "bash" && runs_git && !path.join(".git").exists() {
             d = Decision::Ask;
         }
-        let ok = match d {
-            Decision::Allow => true,
-            Decision::Ask => (self.approve)(what),
-            Decision::Deny => false,
+        let outcome = match d {
+            Decision::Allow => DecisionOutcome::Allow,
+            Decision::Ask => {
+                if (self.approve)(what) {
+                    DecisionOutcome::AskYes
+                } else {
+                    DecisionOutcome::AskNo
+                }
+            }
+            Decision::Deny => DecisionOutcome::Deny,
         };
+        if let Some(ref hook) = self.decision_hook {
+            hook(tool, what, outcome);
+        }
+        let ok = matches!(outcome, DecisionOutcome::Allow | DecisionOutcome::AskYes);
         if ok {
             Ok(())
         } else {
@@ -749,6 +784,7 @@ fn int_arg(a: &Value, k: &str, default: i64) -> i64 {
 
 /// Run one tool. `Err` text goes back to the model as an error result.
 pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
+    *ctx.last_bash_exit_code.borrow_mut() = None;
     if args.as_obj().is_none() {
         return Err("arguments must be a JSON object".into());
     }
@@ -1095,6 +1131,7 @@ pub fn bash_exec(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<BashOutput, Str
 
 fn bash(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<String, String> {
     let res = bash_exec(ctx, cmd, timeout_s)?;
+    *ctx.last_bash_exit_code.borrow_mut() = res.exit_code;
     let head = if res.timed_out {
         format!("timed out after {timeout_s}s")
     } else {
@@ -1576,5 +1613,53 @@ mod tests {
         // local_model falls back to delegate("local", ...) when local_model_handler is None
         let local_out = run(&c, "local_model", &a(r#"{"prompt":"ping"}"#)).unwrap();
         assert_eq!(local_out, "role=local sys=none prompt=ping");
+    }
+
+    #[test]
+    fn decision_hook_and_last_bash_exit_code_are_captured() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_hook = Rc::clone(&seen);
+        let mut c = ctx("decision-hook", Mode::WorkspaceWrite);
+        c.decision_hook = Some(Box::new(move |tool, _what, outcome| {
+            seen_hook.borrow_mut().push((tool.to_string(), outcome));
+        }));
+        c.approve = Box::new(|what| what.contains("echo ok"));
+
+        fs::write(c.root.join("note.txt"), "hello").unwrap();
+        run(&c, "read", &a(r#"{"path":"note.txt"}"#)).unwrap();
+        run(&c, "bash", &a(r#"{"command":"echo ok"}"#)).unwrap();
+        assert_eq!(*c.last_bash_exit_code.borrow(), Some(0));
+
+        #[cfg(windows)]
+        let fail_cmd = "exit /b 4";
+        #[cfg(not(windows))]
+        let fail_cmd = "exit 4";
+        // `approve` returns false for `fail_cmd` -> AskNo
+        assert!(run(&c, "bash", &a(&format!(r#"{{"command":"{fail_cmd}"}}"#))).is_err());
+        assert_eq!(*c.last_bash_exit_code.borrow(), None);
+
+        // Allow + run failing bash -> records exit code 4, then cleared on next non-bash tool
+        c.approve = Box::new(|_| true);
+        run(&c, "bash", &a(&format!(r#"{{"command":"{fail_cmd}"}}"#))).unwrap();
+        assert_eq!(*c.last_bash_exit_code.borrow(), Some(4));
+        run(&c, "read", &a(r#"{"path":"note.txt"}"#)).unwrap();
+        assert_eq!(*c.last_bash_exit_code.borrow(), None);
+
+        // Deny in Plan mode
+        c.set_policies(PermissionMode::Plan, AccessLevel::Auto);
+        assert!(run(&c, "write", &a(r#"{"path":"x.txt","content":"no"}"#)).is_err());
+
+        let log = seen.borrow().clone();
+        assert_eq!(
+            log,
+            vec![
+                ("read".to_string(), DecisionOutcome::Allow),
+                ("bash".to_string(), DecisionOutcome::AskYes),
+                ("bash".to_string(), DecisionOutcome::AskNo),
+                ("bash".to_string(), DecisionOutcome::AskYes),
+                ("read".to_string(), DecisionOutcome::Allow),
+                ("write".to_string(), DecisionOutcome::Deny),
+            ]
+        );
     }
 }

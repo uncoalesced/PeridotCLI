@@ -28,6 +28,7 @@ peridot exec [options] <prompt | ->
 peridot run <graph.json | -> [--cd DIR] [--max-concurrency N] [--json]
 peridot verify [--strict] [--json] [--cd DIR]
 peridot sessions
+peridot trace <id> [--timeline] [--export [file|-]] [--json]
 peridot memory [--help] [init|index|recall|focus|query|trace|record|ingest|build|compact|live|status|verify|export|import]
 
   --provider P     llama-server | strata-poly | nim | anthropic | openai | gemini | a [providers.P] name
@@ -57,6 +58,7 @@ Home: ~/.prdt (%USERPROFILE%\\.prdt on Windows, or PERIDOT_HOME). Config: <prdt_
              skills = true       (skills/*/SKILL.md + <prdt_home>/skills)
   [learning] write_approval = true (approve persona_memory and skill_manage writes)
   [sessions] enabled = true      (JSONL files in <data_dir>/sessions)
+  [trace]    enabled = false     redact = true  (JSONL flight traces in <data_dir>/traces)
   [memory]   enabled = true      (default_budget = 1600, small_bypass_tokens = 6000)
   [verify]   enabled = false     (repair_budget = 2, commands = \"c1;c2\", allow_auto = false, timeout_s = 120)
   [providers.NAME] kind = \"openai\"  base_url = \"https://...\"  env_key = \"MYPROXY_API_KEY\"  model = \"...\"
@@ -543,29 +545,8 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
     let subagent_depth = orchestrate::current_subagent_depth();
     let disable_delegation = a.no_delegate || subagent_depth >= 1;
     let has_delegate = engine::has_distinct_delegate_role(&cfg, &spec.name, &spec.kind, spec.model.as_deref());
-    let on_delegate_fallback: Option<Box<dyn Fn(&str, &str, &str)>> = if json {
-        Some(Box::new(|from, to, reason| {
-            let ev = agent::Event::Fallback {
-                from: from.to_string(),
-                to: to.to_string(),
-                reason: reason.to_string(),
-            };
-            println!("{}", pjson::dumps(&event_json(&ev)));
-        }))
-    } else {
-        None
-    };
     let enable_local_delegate = !is_local && !disable_delegation;
     let enable_role_delegate = has_delegate && !disable_delegation;
-    wire_ctx_handlers(
-        &mut ctx,
-        &cfg,
-        &mem_cfg,
-        enable_local_delegate,
-        enable_role_delegate,
-        None,
-        on_delegate_fallback,
-    );
 
     if let Some(rest) = a.prompt.trim().strip_prefix("/memory") {
         let target = rest.trim();
@@ -599,16 +580,6 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
             Vec::new(),
         ),
     };
-    let prompt = llm::Message::User(a.prompt.clone());
-    let mut save_err: Option<String> = None;
-    let mut save = |m: &llm::Message| {
-        if let (Some(s), None) = (session.as_mut(), &save_err) {
-            save_err = s.append(m).err();
-        }
-    };
-    save(&prompt);
-    let mut messages = history;
-    messages.push(prompt);
     let tools_list = build_exec_tool_specs(&cfg, &spec.name, &spec.kind, spec.model.as_deref(), disable_delegation);
     let eff_overrides = llm::effort::overrides_from_config(&cfg);
     let eff_profile = llm::effort::resolve_effort_profile(&spec.kind, spec.model.as_deref().unwrap_or(""), None, &eff_overrides);
@@ -622,6 +593,80 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
         })
         .unwrap_or_else(|| eff_profile.default_level.clone());
     let req_thinking = llm::effort::thinking_enabled(&req_effort, eff_profile.supports_thinking);
+
+    let trace_cfg = agent::trace::TraceConfig::from_config(&cfg);
+    let (trace_rec, trace_meta) = if trace_cfg.enabled {
+        let run_id = session
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(agent::session::mint_id);
+        let meta = agent::trace::TraceMeta {
+            provider: spec.kind.clone(),
+            model: spec.model.clone().unwrap_or_default(),
+            effort: Some(req_effort.clone()),
+            parent_run_id: None,
+        };
+        let mut trace_secrets = ctx.secret_vars.clone();
+        trace_secrets.extend(custom_env_keys(&cfg));
+        let rec = std::rc::Rc::new(
+            agent::trace::TraceRecorder::new(
+                &agent::trace::traces_dir(&data_dir(&cfg)),
+                &run_id,
+                meta.clone(),
+                trace_cfg.redact,
+                trace_secrets,
+            )
+            .map_err(fail)?,
+        );
+        let hook_rec = std::rc::Rc::clone(&rec);
+        ctx.decision_hook = Some(Box::new(move |tool, _what, outcome| {
+            hook_rec.push_decision(tool, outcome);
+        }));
+        (Some(rec), Some(meta))
+    } else {
+        (None, None)
+    };
+
+    let fb_trace = trace_rec.as_ref().map(std::rc::Rc::clone);
+    let on_delegate_fallback: Option<Box<dyn Fn(&str, &str, &str)>> = if json || fb_trace.is_some() {
+        Some(Box::new(move |from, to, reason| {
+            if let Some(ref tr) = fb_trace {
+                tr.record_fallback(from, to, reason);
+            }
+            if json {
+                let ev = agent::Event::Fallback {
+                    from: from.to_string(),
+                    to: to.to_string(),
+                    reason: reason.to_string(),
+                };
+                println!("{}", pjson::dumps(&event_json(&ev)));
+            } else {
+                eprintln!("[fallback] {} -> {} ({})", term_safe(from), term_safe(to), term_safe(reason));
+            }
+        }))
+    } else {
+        None
+    };
+    wire_ctx_handlers(
+        &mut ctx,
+        &cfg,
+        &mem_cfg,
+        enable_local_delegate,
+        enable_role_delegate,
+        None,
+        on_delegate_fallback,
+    );
+
+    let prompt = llm::Message::User(a.prompt.clone());
+    let mut save_err: Option<String> = None;
+    let mut save = |m: &llm::Message| {
+        if let (Some(s), None) = (session.as_mut(), &save_err) {
+            save_err = s.append(m).err();
+        }
+    };
+    save(&prompt);
+    let mut messages = history;
+    messages.push(prompt);
     let req = llm::ChatRequest {
         system: agent::system_prompt_with_heart(&heart, &mind_snap, &docs, &profile, &skills_cat),
         messages,
@@ -655,6 +700,8 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
     let run_opts = agent::RunOptions {
         verify: verify_cfg.enabled.then_some(verify_cfg),
         interactive_verify_approve: false,
+        trace: trace_rec,
+        trace_meta,
     };
     let result = agent::run_with_options(provider.as_ref(), &ctx, req, a.max_turns, &run_opts, &mut on_event, &mut save);
     if let Some(e) = &save_err {
@@ -682,11 +729,113 @@ pub(crate) fn data_dir(cfg: &BTreeMap<String, String>) -> PathBuf {
 }
 
 /// Every valid `[providers.*] env_key`: bash must not see those either.
-fn custom_env_keys(cfg: &BTreeMap<String, String>) -> Vec<String> {
+pub(crate) fn custom_env_keys(cfg: &BTreeMap<String, String>) -> Vec<String> {
     cfg.iter()
         .filter(|(k, v)| k.starts_with("providers.") && k.ends_with(".env_key") && llm::valid_env_key(v))
         .map(|(_, v)| v.clone())
         .collect()
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TraceArgs {
+    id: String,
+    timeline: bool,
+    export: Option<String>,
+    json: bool,
+}
+
+fn parse_trace_args(argv: &[String]) -> Result<TraceArgs, String> {
+    let mut a = TraceArgs::default();
+    let mut i = 0usize;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--timeline" => {
+                a.timeline = true;
+                i += 1;
+            }
+            "--json" => {
+                a.json = true;
+                i += 1;
+            }
+            "--export" => {
+                let next = argv.get(i + 1).map(String::as_str);
+                if let Some(target) = next.filter(|s| *s == "-" || !s.starts_with("--")) {
+                    if !a.id.is_empty()
+                        || target == "-"
+                        || argv.get(i + 2).is_some_and(|s| !s.starts_with("--"))
+                    {
+                        a.export = Some(target.to_string());
+                        i += 2;
+                        continue;
+                    }
+                }
+                a.export = Some("-".to_string());
+                i += 1;
+            }
+            s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            s => {
+                if !a.id.is_empty() {
+                    return Err(format!("unexpected extra argument '{s}'"));
+                }
+                a.id = s.to_string();
+                i += 1;
+            }
+        }
+    }
+    if a.id.is_empty() {
+        return Err("usage: peridot trace <id> [--timeline] [--export [file|-]] [--json]".into());
+    }
+    agent::session::check_id(&a.id)?;
+    if a.timeline && a.export.is_some() {
+        return Err("--timeline and --export cannot be used together".into());
+    }
+    Ok(a)
+}
+
+fn trace_cmd_with_cfg(
+    argv: &[String],
+    cfg: &BTreeMap<String, String>,
+) -> Result<(String, bool), (bool, String)> {
+    let a = parse_trace_args(argv).map_err(|e| (false, e))?;
+    let fail = |m: String| (a.json, m);
+    let tdir = agent::trace::traces_dir(&data_dir(cfg));
+    let entries = agent::trace::read_trace_lines(&tdir, &a.id).map_err(fail)?;
+    let mut secret_vars: Vec<String> = tools::SECRET_VARS.iter().map(|s| s.to_string()).collect();
+    secret_vars.extend(custom_env_keys(cfg));
+
+    if let Some(dest) = a.export {
+        let jsonl = agent::trace::export_trace_jsonl(&entries, &secret_vars);
+        if dest == "-" {
+            return Ok((jsonl, true));
+        }
+        tools::write_atomic(Path::new(&dest), jsonl.as_bytes()).map_err(fail)?;
+        if a.json {
+            let out = pjson::dumps(&obj([
+                ("ok", true.into()),
+                ("id", a.id.as_str().into()),
+                ("path", dest.as_str().into()),
+                ("count", Value::Int(entries.len() as i64)),
+            ]));
+            return Ok((out, true));
+        }
+        return Ok((format!("exported trace {} to {}", a.id, dest), false));
+    }
+
+    if a.json {
+        let out = pjson::dumps(&obj([
+            ("run_id", a.id.as_str().into()),
+            ("count", Value::Int(entries.len() as i64)),
+            ("entries", Value::Arr(entries)),
+        ]));
+        return Ok((out, true));
+    }
+
+    Ok((agent::trace::format_timeline(&entries), false))
+}
+
+fn trace_cmd(argv: &[String]) -> Result<(String, bool), (bool, String)> {
+    let cfg = load_config();
+    trace_cmd_with_cfg(argv, &cfg)
 }
 
 pub(crate) fn list_sessions_text(cfg: &BTreeMap<String, String>) -> Result<String, String> {
@@ -1235,6 +1384,29 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("trace") => match trace_cmd(&argv[1..]) {
+            Ok((out, raw)) => {
+                if !out.is_empty() {
+                    if raw {
+                        print!("{out}");
+                        if !out.ends_with('\n') {
+                            println!();
+                        }
+                    } else {
+                        println!("{}", term_safe(&out));
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err((json, msg)) => {
+                if json {
+                    println!("{}", pjson::dumps(&obj([("type", "error".into()), ("message", msg.as_str().into())])));
+                } else {
+                    eprintln!("peridot: {}", term_safe(&msg));
+                }
+                ExitCode::FAILURE
+            }
+        },
         Some("memory" | "mem") => match memory_cmd(&argv[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -1508,6 +1680,84 @@ mod tests {
 
         assert!(parse_run_args(&v(&["--json"])).is_err());
         assert!(parse_run_args(&v(&["--max-concurrency", "0", "-"])).is_err());
+    }
+
+    #[test]
+    fn trace_args_timeline_json_and_redacted_export() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        let p1 = parse_trace_args(&v(&["cafe-0001", "--timeline"])).unwrap();
+        assert_eq!(p1.id, "cafe-0001");
+        assert!(p1.timeline);
+        assert!(p1.export.is_none());
+
+        let p2 = parse_trace_args(&v(&["cafe-0001", "--export"])).unwrap();
+        assert_eq!(p2.export.as_deref(), Some("-"));
+
+        let p3 = parse_trace_args(&v(&["cafe-0001", "--export", "out.jsonl", "--json"])).unwrap();
+        assert_eq!(p3.export.as_deref(), Some("out.jsonl"));
+        assert!(p3.json);
+
+        let p4 = parse_trace_args(&v(&["--export", "out.jsonl", "cafe-0001"])).unwrap();
+        assert_eq!(p4.id, "cafe-0001");
+        assert_eq!(p4.export.as_deref(), Some("out.jsonl"));
+
+        assert!(parse_trace_args(&v(&["../bad"])).is_err());
+        assert!(parse_trace_args(&v(&["cafe-0001", "--timeline", "--export", "-"])).is_err());
+        assert!(parse_trace_args(&v(&[])).is_err());
+
+        let d = tools::test_scratch_dir("pcli_trace_cmd");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut cfg = BTreeMap::new();
+        cfg.insert("defaults.data_dir".into(), tools::show(&d));
+
+        let tdir = agent::trace::traces_dir(&d);
+        let meta = agent::trace::TraceMeta {
+            provider: "openai".into(),
+            model: "gpt-6.2-astra".into(),
+            effort: Some("medium".into()),
+            parent_run_id: None,
+        };
+        let rec = agent::trace::TraceRecorder::new(&tdir, "cafe-0099", meta.clone(), false, vec![]).unwrap();
+        rec.record_turn_start(Some(&meta), 1, "abcd1234");
+        rec.record_tool_call(
+            Some(&meta),
+            1,
+            "bash",
+            "allow",
+            5,
+            Some(0),
+            Some("secret=sk-ant-1234567890abcdef"),
+            None,
+        );
+        rec.record_turn_end(Some(&meta), 1, 9, Some("completed"));
+
+        let (tl_out, tl_raw) = trace_cmd_with_cfg(&v(&["cafe-0099", "--timeline"]), &cfg).unwrap();
+        assert!(!tl_raw);
+        assert!(tl_out.contains("trace cafe-0099 (3 events)") && tl_out.contains("bash decision=allow exit=0"), "{tl_out}");
+
+        let (json_out, json_raw) = trace_cmd_with_cfg(&v(&["cafe-0099", "--json"]), &cfg).unwrap();
+        assert!(json_raw);
+        let parsed = pjson::parse(&json_out).unwrap();
+        assert_eq!(parsed.get("run_id").and_then(|x| x.as_str()), Some("cafe-0099"));
+        assert_eq!(parsed.get("count").and_then(|x| x.as_int()), Some(3));
+
+        let (stdout_export, exp_raw) = trace_cmd_with_cfg(&v(&["cafe-0099", "--export", "-"]), &cfg).unwrap();
+        assert!(exp_raw);
+        assert!(!stdout_export.contains("sk-ant-1234567890abcdef"), "{stdout_export}");
+        assert!(stdout_export.contains("secret=***"), "{stdout_export}");
+
+        let export_file = d.join("exported.trace.jsonl");
+        let export_file_str = tools::show(&export_file);
+        let (file_msg, file_raw) = trace_cmd_with_cfg(&v(&["cafe-0099", "--export", &export_file_str]), &cfg).unwrap();
+        assert!(!file_raw);
+        assert!(file_msg.contains("exported trace cafe-0099"), "{file_msg}");
+        let written = std::fs::read_to_string(&export_file).unwrap();
+        assert!(!written.contains("sk-ant-1234567890abcdef"), "{written}");
+        assert!(written.contains("secret=***"), "{written}");
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
