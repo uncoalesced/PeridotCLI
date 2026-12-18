@@ -8,6 +8,7 @@
 
 use pjson::{obj, Value};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -16,6 +17,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub mod checkpoint;
+pub mod mcp;
 pub mod sha256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +225,13 @@ pub fn decide_combined(
     bash_cmd: Option<&str>,
 ) -> Decision {
     use Decision::*;
+    if tool.starts_with("mcp__") {
+        return if perm == PermissionMode::Plan {
+            Deny
+        } else {
+            Ask
+        };
+    }
     if perm == PermissionMode::Auto && access == AccessLevel::Full {
         return Allow;
     }
@@ -315,6 +324,10 @@ pub struct Ctx {
     pub checkpoint: Option<Rc<checkpoint::CheckpointStore>>,
     /// Optional hook invoked on every permission check with `(tool, what, outcome)`.
     pub decision_hook: Option<Box<dyn Fn(&str, &str, DecisionOutcome)>>,
+    /// Policy overrides for discovered MCP tools (`mcp__<server>__<tool>`).
+    pub mcp_policies: BTreeMap<String, mcp::McpToolPolicy>,
+    /// Optional handler for `mcp__*` tools.
+    pub mcp_handler: Option<Box<dyn Fn(&str, &Value) -> Result<String, String>>>,
     /// Exit code of the latest `bash` tool execution (cleared at the start of `tools::run`).
     pub last_bash_exit_code: RefCell<Option<i32>>,
 }
@@ -412,6 +425,8 @@ impl Ctx {
             learning_handler: None,
             checkpoint: None,
             decision_hook: None,
+            mcp_policies: BTreeMap::new(),
+            mcp_handler: None,
             last_bash_exit_code: RefCell::new(None),
         })
     }
@@ -469,6 +484,22 @@ impl Ctx {
             self.is_inside(path),
             bash_cmd,
         );
+        if tool.starts_with("mcp__") {
+            let policy = self.mcp_policies.get(tool).copied().unwrap_or_default();
+            d = if self.permission_mode == PermissionMode::Plan {
+                if !policy.read_only {
+                    Decision::Deny
+                } else if policy.auto_allow {
+                    Decision::Allow
+                } else {
+                    Decision::Ask
+                }
+            } else if policy.auto_allow && self.permission_mode != PermissionMode::Manual {
+                Decision::Allow
+            } else {
+                Decision::Ask
+            };
+        }
         if !self.learning_write_approval && d == Decision::Ask && matches!(tool, "persona_memory" | "skill_manage") {
             d = Decision::Allow;
         }
@@ -953,6 +984,13 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                 .join("\n");
             *ctx.plan.borrow_mut() = plan;
             Ok(if text.is_empty() { "(plan cleared)".into() } else { text })
+        }
+        name if name.starts_with("mcp__") => {
+            ctx.check(name, &ctx.root, &format!("mcp tool {name}"))?;
+            match &ctx.mcp_handler {
+                Some(h) => h(name, args),
+                None => Err(format!("MCP tool '{name}' is not configured")),
+            }
         }
         other => Err(format!("unknown tool '{other}'")),
     }
@@ -1661,5 +1699,80 @@ mod tests {
                 ("write".to_string(), DecisionOutcome::Deny),
             ]
         );
+    }
+
+    #[test]
+    fn mcp_permission_matrix_and_dispatch() {
+        use AccessLevel as A;
+        use Decision::*;
+        use PermissionMode as P;
+
+        // decide_combined never auto-allows mcp__ even under Auto + Full.
+        assert_eq!(decide_combined(P::Plan, A::Full, "mcp__srv__tool", true, None), Deny);
+        assert_eq!(decide_combined(P::Manual, A::Strict, "mcp__srv__tool", true, None), Ask);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "mcp__srv__tool", true, None), Ask);
+        assert_eq!(decide_combined(P::Auto, A::Full, "mcp__srv__tool", true, None), Ask);
+
+        let tool_name = "mcp__stub__echo";
+        let asked_count = Rc::new(RefCell::new(0usize));
+        let asked_c = Rc::clone(&asked_count);
+
+        let mut c = ctx("mcp-perm", Mode::Yolo);
+        c.approve = Box::new(move |_| {
+            *asked_c.borrow_mut() += 1;
+            false
+        });
+        c.mcp_handler = Some(Box::new(|name, args| {
+            let msg = args.get("msg").and_then(Value::as_str).unwrap_or("");
+            Ok(format!("dispatched:{name}:{msg}"))
+        }));
+
+        // 1. Default policy under Auto + Full (Mode::Yolo): asks and is denied when approve returns false.
+        let err = run(&c, tool_name, &a(r#"{"msg":"hi"}"#)).unwrap_err();
+        assert!(err.starts_with("denied"), "{err}");
+        assert_eq!(*asked_count.borrow(), 1);
+
+        // 2. Plan mode with read_only = false: denied immediately without asking (even if auto_allow = true).
+        c.set_policies(P::Plan, A::Full);
+        c.mcp_policies.insert(
+            tool_name.into(),
+            mcp::McpToolPolicy { auto_allow: true, read_only: false },
+        );
+        let err = run(&c, tool_name, &a(r#"{"msg":"hi"}"#)).unwrap_err();
+        assert!(err.starts_with("denied"), "{err}");
+        assert_eq!(*asked_count.borrow(), 1);
+
+        // 3. Plan mode with read_only = true and auto_allow = false: asks (and dispatches when approved).
+        c.mcp_policies.insert(
+            tool_name.into(),
+            mcp::McpToolPolicy { auto_allow: false, read_only: true },
+        );
+        assert!(run(&c, tool_name, &a(r#"{"msg":"hi"}"#)).unwrap_err().starts_with("denied"));
+        assert_eq!(*asked_count.borrow(), 2);
+
+        let asked_yes = Rc::clone(&asked_count);
+        c.approve = Box::new(move |_| {
+            *asked_yes.borrow_mut() += 1;
+            true
+        });
+        let out = run(&c, tool_name, &a(r#"{"msg":"plan-ro"}"#)).unwrap();
+        assert_eq!(out, "dispatched:mcp__stub__echo:plan-ro");
+        assert_eq!(*asked_count.borrow(), 3);
+
+        // 4. Manual mode asks even when auto_allow = true.
+        c.set_policies(P::Manual, A::Full);
+        c.mcp_policies.insert(
+            tool_name.into(),
+            mcp::McpToolPolicy { auto_allow: true, read_only: false },
+        );
+        let out = run(&c, tool_name, &a(r#"{"msg":"manual"}"#)).unwrap();
+        assert_eq!(out, "dispatched:mcp__stub__echo:manual");
+        assert_eq!(*asked_count.borrow(), 4);
+
+        // 5. AcceptEdits / Auto with auto_allow = true skips prompt.
+        c.set_policies(P::AcceptEdits, A::Auto);
+        let out = run(&c, tool_name, &a(r#"{"msg":"auto"}"#)).unwrap();
+        assert_eq!(out, "dispatched:mcp__stub__echo:auto");
+        assert_eq!(*asked_count.borrow(), 4);
     }
 }
