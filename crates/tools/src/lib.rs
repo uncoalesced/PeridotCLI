@@ -16,6 +16,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub mod checkpoint;
+pub mod lsp;
 pub mod sha256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +240,13 @@ pub fn decide_combined(
             Ask
         };
     }
+    if matches!(tool, "lsp_definition" | "lsp_references" | "lsp_diagnostics") {
+        return if inside || (access == AccessLevel::Full && perm != PermissionMode::Plan) {
+            Allow
+        } else {
+            Ask
+        };
+    }
     if perm == PermissionMode::Plan {
         return Deny;
     }
@@ -311,6 +319,8 @@ pub struct Ctx {
     pub learning_write_approval: bool,
     /// Optional handler for `persona_memory`, `skill_manage`, and `session_search` tools.
     pub learning_handler: Option<Box<dyn Fn(&str, &Value) -> Result<String, String>>>,
+    /// Optional handler for read-only LSP tools (`lsp_definition`, `lsp_references`, `lsp_diagnostics`).
+    pub lsp_handler: Option<Box<dyn Fn(&str, &Value) -> Result<String, String>>>,
     /// Optional reversible file checkpoint store for `write` and `edit` tools.
     pub checkpoint: Option<Rc<checkpoint::CheckpointStore>>,
     /// Optional hook invoked on every permission check with `(tool, what, outcome)`.
@@ -410,6 +420,7 @@ impl Ctx {
             delegate_handler: None,
             learning_write_approval: true,
             learning_handler: None,
+            lsp_handler: None,
             checkpoint: None,
             decision_hook: None,
             last_bash_exit_code: RefCell::new(None),
@@ -688,6 +699,22 @@ pub fn specs() -> Vec<(&'static str, &'static str, Value)> {
                 ("query", "string", "Keywords to search across previous conversations"),
                 ("limit", "integer", "Max matching sessions to return (default 5)"),
             ], &["query"])),
+        ("lsp_definition", "Look up symbol definition locations via the configured Language Server Protocol server.",
+            schema(&[
+                ("path", "string", "File path, relative to the workspace or absolute"),
+                ("line", "integer", "Line number, 1-based"),
+                ("character", "integer", "Column/character number, 1-based"),
+            ], &["path", "line", "character"])),
+        ("lsp_references", "Find symbol reference locations via the configured Language Server Protocol server.",
+            schema(&[
+                ("path", "string", "File path, relative to the workspace or absolute"),
+                ("line", "integer", "Line number, 1-based"),
+                ("character", "integer", "Column/character number, 1-based"),
+            ], &["path", "line", "character"])),
+        ("lsp_diagnostics", "Return Language Server Protocol diagnostics for a file.",
+            schema(&[
+                ("path", "string", "File path, relative to the workspace or absolute"),
+            ], &["path"])),
     ]
 }
 
@@ -826,6 +853,14 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
             match &ctx.learning_handler {
                 Some(h) => h(name, args),
                 None => Err(format!("{name} handler is not active in this mode")),
+            }
+        }
+        "lsp_definition" | "lsp_references" | "lsp_diagnostics" => {
+            let p = ctx.resolve(arg(args, "path")?)?;
+            ctx.check(name, &p, &format!("{name} {}", show(&p)))?;
+            match &ctx.lsp_handler {
+                Some(h) => h(name, args),
+                None => Err("LSP adapter is unavailable (no configured language server found on PATH)".into()),
             }
         }
         "read" => {
@@ -1661,5 +1696,39 @@ mod tests {
                 ("write".to_string(), DecisionOutcome::Deny),
             ]
         );
+    }
+
+    #[test]
+    fn lsp_tools_permissions_and_dispatch() {
+        use AccessLevel as A;
+        use Decision::*;
+        use PermissionMode as P;
+
+        for tool in ["lsp_definition", "lsp_references", "lsp_diagnostics"] {
+            assert_eq!(decide_combined(P::Plan, A::Strict, tool, true, None), Allow);
+            assert_eq!(decide_combined(P::Plan, A::Auto, tool, true, None), Allow);
+            assert_eq!(decide_combined(P::Plan, A::Full, tool, true, None), Allow);
+            assert_eq!(decide_combined(P::Plan, A::Strict, tool, false, None), Ask);
+            assert_eq!(decide_combined(P::Plan, A::Full, tool, false, None), Ask);
+            assert_eq!(decide_combined(P::AcceptEdits, A::Full, tool, false, None), Allow);
+            assert!(specs().iter().any(|(n, _, _)| *n == tool), "missing spec for {tool}");
+        }
+
+        let mut c = ctx("lsp-dispatch", Mode::ReadOnly);
+        fs::write(c.root.join("main.rs"), "fn main() {}\n").unwrap();
+        fs::write(c.root.join(".env"), "SECRET=1\n").unwrap();
+
+        let unavail = run(&c, "lsp_diagnostics", &a(r#"{"path":"main.rs"}"#)).unwrap_err();
+        assert!(unavail.contains("unavailable"), "{unavail}");
+
+        c.lsp_handler = Some(Box::new(|tool, args| {
+            Ok(format!("tool={tool} path={}", args.get("path").and_then(|v| v.as_str()).unwrap_or("")))
+        }));
+        assert_eq!(
+            run(&c, "lsp_definition", &a(r#"{"path":"main.rs","line":1,"character":4}"#)).unwrap(),
+            "tool=lsp_definition path=main.rs"
+        );
+        assert!(run(&c, "lsp_diagnostics", &a(r#"{"path":".env"}"#)).unwrap_err().starts_with("denied"));
+        assert!(run(&c, "lsp_references", &a(r#"{"path":"../outside.rs","line":1,"character":1}"#)).unwrap_err().starts_with("denied"));
     }
 }

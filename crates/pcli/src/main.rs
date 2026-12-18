@@ -378,12 +378,16 @@ pub(crate) fn build_tool_specs(
     let extra = cfg.get("tools.extra").map(|v| v != "false").unwrap_or(true);
     let is_local = engine::is_local_kind(active_kind);
     let has_delegate = engine::has_distinct_delegate_role(cfg, active_name, active_kind, active_model);
+    let has_lsp = tools::lsp::has_available_server(&tools::lsp::parse_configs(cfg));
     let mut list = agent::tool_specs(extra);
     if is_local {
         list.retain(|t| t.name != "local_model");
     }
     if !has_delegate {
         list.retain(|t| t.name != "delegate");
+    }
+    if !has_lsp {
+        list.retain(|t| !matches!(t.name.as_str(), "lsp_definition" | "lsp_references" | "lsp_diagnostics"));
     }
     list
 }
@@ -409,6 +413,7 @@ pub(crate) fn wire_ctx_handlers(
     enable_local_delegate: bool,
     enable_role_delegate: bool,
     shared_local_engine: Option<std::rc::Rc<std::cell::RefCell<Option<engine::RunningEngine>>>>,
+    shared_lsp: Option<std::rc::Rc<std::cell::RefCell<Option<tools::lsp::LspManager>>>>,
     on_delegate_fallback: Option<Box<dyn Fn(&str, &str, &str)>>,
 ) {
     let on = |k: &str| cfg.get(k).map(|v| v != "false").unwrap_or(true);
@@ -488,6 +493,30 @@ pub(crate) fn wire_ctx_handlers(
         }
         _ => Err(format!("unknown learning tool '{tool_name}'")),
     }));
+
+    let lsp_configs = tools::lsp::parse_configs(cfg);
+    if tools::lsp::has_available_server(&lsp_configs) {
+        let lsp_holder = shared_lsp.unwrap_or_else(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
+        let lsp_root = ctx.root.clone();
+        let lsp_secrets = ctx.secret_vars.clone();
+        ctx.lsp_handler = Some(Box::new(move |tool_name, args| {
+            let path_str = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing string argument 'path'".to_string())?;
+            let joined = if Path::new(path_str).is_absolute() {
+                PathBuf::from(path_str)
+            } else {
+                lsp_root.join(path_str)
+            };
+            let resolved = tools::resolve_normalized(&joined)?;
+            let mut mgr_opt = lsp_holder.borrow_mut();
+            let mgr = mgr_opt.get_or_insert_with(|| {
+                tools::lsp::LspManager::new(lsp_configs.clone(), lsp_secrets.clone())
+            });
+            mgr.handle_tool(&lsp_root, tool_name, args, &resolved)
+        }));
+    }
 }
 
 fn exec(argv: &[String]) -> Result<(), (bool, String)> {
@@ -655,6 +684,7 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
         &mem_cfg,
         enable_local_delegate,
         enable_role_delegate,
+        None,
         None,
         on_delegate_fallback,
     );
@@ -1784,6 +1814,47 @@ mod tests {
         assert!(written.contains("secret=***"), "{written}");
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lsp_tool_offering_omits_missing_binary_and_wires_available_server() {
+        let empty_cfg = BTreeMap::new();
+        let empty_tools = build_tool_specs(&empty_cfg, "anthropic", "anthropic", None);
+        assert!(!empty_tools.iter().any(|t| t.name.starts_with("lsp_")));
+
+        let mut missing_cfg = BTreeMap::new();
+        missing_cfg.insert("lsp.rust.command".into(), "nonexistent-lsp-xyz".into());
+        let missing_tools = build_tool_specs(&missing_cfg, "anthropic", "anthropic", None);
+        assert!(!missing_tools.iter().any(|t| t.name == "lsp_definition"));
+        assert!(!missing_tools.iter().any(|t| t.name == "lsp_references"));
+        assert!(!missing_tools.iter().any(|t| t.name == "lsp_diagnostics"));
+
+        let scratch = tools::test_scratch_dir("pcli_lsp_offer");
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        #[cfg(windows)]
+        let fake_exe = scratch.join("stub-lsp.exe");
+        #[cfg(not(windows))]
+        let fake_exe = scratch.join("stub-lsp");
+        std::fs::write(&fake_exe, b"stub").unwrap();
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut avail_cfg = BTreeMap::new();
+        avail_cfg.insert("lsp.rust.command".into(), tools::show(&fake_exe));
+        let avail_tools = build_tool_specs(&avail_cfg, "anthropic", "anthropic", None);
+        assert!(avail_tools.iter().any(|t| t.name == "lsp_definition"));
+        assert!(avail_tools.iter().any(|t| t.name == "lsp_references"));
+        assert!(avail_tools.iter().any(|t| t.name == "lsp_diagnostics"));
+
+        let mut ctx = tools::Ctx::new(&scratch, tools::Mode::ReadOnly, scratch.join(".s"), Box::new(|_| false)).unwrap();
+        wire_ctx_handlers(&mut ctx, &avail_cfg, &pmem::MemoryConfig::default(), false, false, None, None, None);
+        assert!(ctx.lsp_handler.is_some());
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
 
