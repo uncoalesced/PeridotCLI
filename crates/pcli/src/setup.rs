@@ -872,7 +872,7 @@ pub fn run_doctor(workspace_root: &Path) -> Result<(), String> {
     let git_ok = Command::new("git").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
     let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
     let curl_ok = Command::new(curl_bin).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-    let cloud_on = cfg.get("cloud.enabled").is_none_or(|v| v != "false");
+    let cloud_on = cfg.get("cloud.enabled").map_or(true, |v| v != "false");
 
     println!("{}Peridot Doctor{}", c.lime, c.reset);
     println!("  home:       {} (exists={})", tools::show(&prdt), prdt.is_dir());

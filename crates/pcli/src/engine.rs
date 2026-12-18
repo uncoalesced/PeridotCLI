@@ -25,6 +25,16 @@ pub fn is_local_kind(kind: &str) -> bool {
     matches!(kind, "llama-server" | "strata-poly")
 }
 
+pub fn resolve_local_engine_kind(cfg: &BTreeMap<String, String>) -> String {
+    if let Some(k) = cfg.get("engine.kind").map(|s| s.trim()).filter(|k| is_local_kind(k)) {
+        return k.to_string();
+    }
+    if let Some(k) = cfg.get("defaults.provider").map(|s| s.trim()).filter(|k| is_local_kind(k)) {
+        return k.to_string();
+    }
+    "llama-server".to_string()
+}
+
 pub fn resolve_llama_bin(cfg: &BTreeMap<String, String>) -> Option<PathBuf> {
     if let Some(bin) = cfg.get("engine.bin").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(bin);
@@ -44,13 +54,6 @@ pub fn resolve_llama_bin(cfg: &BTreeMap<String, String>) -> Option<PathBuf> {
     let home_bin = crate::home::prdt_home().join("bin").join(exe_name);
     if home_bin.is_file() {
         return Some(home_bin);
-    }
-    #[cfg(windows)]
-    {
-        let fallback = Path::new(r"E:\Peridot\tools\llama-server\llama-server.exe");
-        if fallback.is_file() {
-            return Some(fallback.to_path_buf());
-        }
     }
     #[cfg(not(windows))]
     {
@@ -101,16 +104,10 @@ pub fn resolve_model_path(cfg: &BTreeMap<String, String>, workspace_root: &Path)
             return Some(p);
         }
     }
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut search_roots = vec![
+    let search_roots = vec![
         workspace_root.join("models"),
         crate::home::prdt_home().join("models"),
     ];
-    #[cfg(windows)]
-    {
-        search_roots.push(PathBuf::from(r"E:\Peridot CLI\models"));
-        search_roots.push(PathBuf::from(r"E:\Peridot\models"));
-    }
     for root in search_roots {
         if !root.is_dir() {
             continue;
@@ -243,6 +240,7 @@ pub fn build_local_model_handler(
         .and_then(|p| Path::new(p).file_stem().and_then(|s| s.to_str()).map(str::to_string))
         .unwrap_or_else(|| "local".to_string());
 
+    let local_kind = resolve_local_engine_kind(&cfg);
     Box::new(move |prompt: &str, system: Option<&str>| {
         if engine_holder.borrow().is_none() {
             let eng = ensure_local_engine(&local_url, &cfg, &workspace_root, &mut |msg| {
@@ -250,7 +248,7 @@ pub fn build_local_model_handler(
             })?;
             *engine_holder.borrow_mut() = Some(eng);
         }
-        let provider = llm::provider("llama-server", Some(&local_model), Some(&local_url), false, None)
+        let provider = llm::provider(&local_kind, Some(&local_model), Some(&local_url), false, None)
             .map_err(|e| e.to_string())?;
         let req = llm::ChatRequest {
             system: system
@@ -292,5 +290,21 @@ mod tests {
         assert_eq!(found[1].1.file_name().unwrap().to_str().unwrap(), "big-00001-of-00002.gguf");
 
         let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn resolves_configured_local_engine_kind() {
+        let empty = BTreeMap::new();
+        assert_eq!(resolve_local_engine_kind(&empty), "llama-server");
+
+        let mut cfg = BTreeMap::new();
+        cfg.insert("defaults.provider".into(), "strata-poly".into());
+        assert_eq!(resolve_local_engine_kind(&cfg), "strata-poly");
+
+        cfg.insert("engine.kind".into(), "llama-server".into());
+        assert_eq!(resolve_local_engine_kind(&cfg), "llama-server");
+
+        cfg.insert("engine.kind".into(), "strata-poly".into());
+        assert_eq!(resolve_local_engine_kind(&cfg), "strata-poly");
     }
 }
