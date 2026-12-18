@@ -76,15 +76,24 @@ fn scan_dir(dir: &Path, out: &mut BTreeMap<String, SkillMeta>) {
     }
 }
 
-/// Discover skills from `<root>/skills/*/SKILL.md`, then optional `extra_dir/*/SKILL.md`.
-/// Project-local skills win on name collisions.
-pub fn discover(root: &Path, extra_dir: Option<&Path>) -> Vec<SkillMeta> {
+/// Discover skills from `<root>/skills/*/SKILL.md`, then each dir in `extra_dirs/*/SKILL.md`.
+/// Project-local skills win on name collisions, followed by earlier `extra_dirs`.
+pub fn discover_with_extras(root: &Path, extra_dirs: &[PathBuf]) -> Vec<SkillMeta> {
     let mut map = BTreeMap::new();
     scan_dir(&root.join("skills"), &mut map);
-    if let Some(extra) = extra_dir {
+    for extra in extra_dirs {
         scan_dir(extra, &mut map);
     }
     map.into_values().collect()
+}
+
+/// Discover skills from `<root>/skills/*/SKILL.md`, then optional `extra_dir/*/SKILL.md`.
+/// Project-local skills win on name collisions.
+pub fn discover(root: &Path, extra_dir: Option<&Path>) -> Vec<SkillMeta> {
+    match extra_dir {
+        Some(extra) => discover_with_extras(root, &[extra.to_path_buf()]),
+        None => discover_with_extras(root, &[]),
+    }
 }
 
 /// Format matching skills into a prompt catalog capped for local (~1500 chars) or cloud (~6000 chars).

@@ -879,6 +879,10 @@ pub fn run_doctor(workspace_root: &Path) -> Result<(), String> {
     println!("  config:     {} (exists={})", tools::show(&cfg_path), cfg_path.is_file());
     println!("  skills dir: {} (exists={})", tools::show(&home::skills_dir()), home::skills_dir().is_dir());
     println!("  plugins dir: {} (exists={})", tools::show(&home::plugins_dir()), home::plugins_dir().is_dir());
+    let plugin_disc = crate::plugins::discover(&home::plugins_dir(), &cfg);
+    for line in crate::plugins::format_doctor_lines(&plugin_disc) {
+        println!("{line}");
+    }
     println!("  memory dir: {} (exists={})", tools::show(&home::memory_dir()), home::memory_dir().is_dir());
     println!("  memories:   {} (exists={})", tools::show(&home::memories_dir()), home::memories_dir().is_dir());
     println!("  heart/mind: HEART.md={} MIND.md={}", home::heart_path().is_file(), home::mind_path().is_file());

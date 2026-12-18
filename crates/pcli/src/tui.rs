@@ -2540,7 +2540,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
 
     let load_skills = |cfg: &BTreeMap<String, String>| -> Vec<agent::skills::SkillMeta> {
         if on_cfg(cfg, "agent.skills") {
-            agent::skills::discover(&canon_root, Some(&home::skills_dir()))
+            crate::discover_skills(&canon_root, cfg)
         } else {
             Vec::new()
         }

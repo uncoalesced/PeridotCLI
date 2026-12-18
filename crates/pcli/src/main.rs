@@ -5,6 +5,7 @@ mod arena;
 mod engine;
 mod home;
 mod orchestrate;
+mod plugins;
 mod setup;
 mod term_unix;
 mod theme;
@@ -407,12 +408,29 @@ pub(crate) fn init_mcp_manager(
     root: &Path,
     secret_vars: &[String],
 ) -> Result<Option<std::rc::Rc<tools::mcp::McpManager>>, String> {
-    let configs = tools::mcp::configs_from_map(cfg)?;
+    let mut configs = tools::mcp::configs_from_map(cfg)?;
+    let mut seen: std::collections::BTreeSet<String> =
+        configs.iter().map(|c| c.name.clone()).collect();
+    for p_mcp in plugins::enabled_mcp_configs(&home::plugins_dir(), cfg) {
+        if !seen.insert(p_mcp.name.clone()) {
+            return Err(format!(
+                "duplicate MCP server '{}' configured in both config and plugin",
+                p_mcp.name
+            ));
+        }
+        configs.push(p_mcp);
+    }
     if configs.is_empty() {
         return Ok(None);
     }
     let mgr = tools::mcp::McpManager::from_configs(configs, root, secret_vars)?;
     Ok(Some(std::rc::Rc::new(mgr)))
+}
+
+pub(crate) fn discover_skills(root: &Path, cfg: &BTreeMap<String, String>) -> Vec<agent::skills::SkillMeta> {
+    let mut extras = vec![home::skills_dir()];
+    extras.extend(plugins::enabled_skills_dirs(&home::plugins_dir(), cfg));
+    agent::skills::discover_with_extras(root, &extras)
 }
 
 pub(crate) fn mcp_tool_specs(mgr: Option<&std::rc::Rc<tools::mcp::McpManager>>) -> Vec<llm::ToolSpec> {
@@ -595,7 +613,7 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
     let mind_snap = agent::learning::PersonaStore::from_prdt_home(&home::prdt_home()).load_mind_snapshot();
     let profile = agent::user_profile(&ctx.root, Some(&home::prdt_home()));
     let skills_cat = if on("agent.skills") {
-        let skills = agent::skills::discover(&ctx.root, Some(&home::skills_dir()));
+        let skills = discover_skills(&ctx.root, &cfg);
         agent::skills::format_catalog(&skills, is_local)
     } else {
         String::new()
@@ -1085,7 +1103,8 @@ fn skills_cmd(argv: &[String], cwd: &Path) -> Result<(), String> {
     let sub = argv.first().map(String::as_str).unwrap_or("list");
     match sub {
         "list" => {
-            let found = agent::skills::discover(cwd, Some(&home::skills_dir()));
+            let cfg = load_config();
+            let found = discover_skills(cwd, &cfg);
             if found.is_empty() {
                 println!("no skills found in {} or {}", tools::show(&cwd.join("skills")), tools::show(&home::skills_dir()));
             } else {
