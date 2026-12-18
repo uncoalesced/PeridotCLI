@@ -65,12 +65,38 @@ pub fn assemble(
     profile: &str,
     skills_catalog: &str,
 ) -> AssembledPrompt {
+    assemble_with_ponytail(
+        ctx,
+        heart,
+        mind_snapshot,
+        docs,
+        profile,
+        skills_catalog,
+        crate::ponytail::PonytailLevel::Off,
+        crate::ponytail::PonytailView::Active,
+        "",
+    )
+}
+
+/// Assemble full prompt sections including native Ponytail ruleset and optional cached reuse map.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_with_ponytail(
+    ctx: &PromptContext<'_>,
+    heart: &str,
+    mind_snapshot: &str,
+    docs: &str,
+    profile: &str,
+    skills_catalog: &str,
+    ponytail_level: crate::ponytail::PonytailLevel,
+    ponytail_view: crate::ponytail::PonytailView,
+    reuse_map: &str,
+) -> AssembledPrompt {
     let start = Instant::now();
     let is_local = ctx.runtime == RuntimeProfile::Local;
     let pp = ProviderPromptProfile::from_provider(ctx.provider_kind, ctx.model, is_local);
     let xml = pp.xml_sections_preferred;
 
-    let mut sections = Vec::with_capacity(10);
+    let mut sections = Vec::with_capacity(12);
     let identity = if heart.trim().is_empty() {
         if pp.inject_safety_boundary {
             global::GLOBAL_CORE.to_string()
@@ -119,6 +145,14 @@ pub fn assemble(
             "task_preprompt",
             wrap_section(xml, "task_guidance", lines.join("\n")),
         ));
+    }
+
+    let ponytail_text = crate::ponytail::ruleset_for_view(ponytail_level, ponytail_view);
+    if !ponytail_text.is_empty() {
+        sections.push(("ponytail", wrap_section(xml, "ponytail", ponytail_text.to_string())));
+    }
+    if !reuse_map.trim().is_empty() && !matches!(ponytail_level, crate::ponytail::PonytailLevel::Off) {
+        sections.push(("reuse_map", wrap_section(xml, "reuse_map", reuse_map.trim().to_string())));
     }
 
     sections.push((

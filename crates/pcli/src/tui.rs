@@ -38,6 +38,9 @@ pub const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd { name: "/memory", desc: "Run pmem recall or focus (/memory <path|symbol>)" },
     SlashCmd { name: "/init", desc: "Initialize .peridot/memory, AGENTS.md, and USER.md" },
     SlashCmd { name: "/review", desc: "Review uncommitted git changes" },
+    SlashCmd { name: "/ponytail", desc: "Set coding discipline level or checklist (/ponytail [off|lite|full|ultra|review|audit])" },
+    SlashCmd { name: "/debt", desc: "Scan workspace for `shortcut:` / `ponytail:` debt markers" },
+    SlashCmd { name: "/projects", desc: "List or prune registered projects (/projects [list|prune])" },
     SlashCmd { name: "/doctor", desc: "Verify .prdt home, local engine, API keys, and zero telemetry" },
     SlashCmd { name: "/btw", desc: "Ask a one-shot side question without adding to session" },
     SlashCmd { name: "/new", desc: "Start a fresh session and clear history" },
@@ -2366,7 +2369,24 @@ fn execute_agent_turn(
     let ws_exts_owned = crate::collect_workspace_exts(tc.canon_root);
     let ws_exts: Vec<&str> = ws_exts_owned.iter().map(String::as_str).collect();
     let tool_names: Vec<&str> = tool_list.iter().map(|t| t.name.as_str()).collect();
-    let assembled = agent::system_prompt_sections_for_context(
+    let ponytail_level = if agent::ponytail::is_deactivation_command(prompt_text) {
+        agent::ponytail::PonytailLevel::Off
+    } else if let Some(raw) = tc.cfg.get("ponytail.level") {
+        agent::ponytail::PonytailLevel::parse(raw).unwrap_or_else(|| agent::ponytail::resolve_default_level(tc.cfg))
+    } else {
+        agent::ponytail::resolve_default_level(tc.cfg)
+    };
+    let ponytail_view = match tc.cfg.get("ponytail.view").map(String::as_str) {
+        Some("review") => agent::ponytail::PonytailView::Review,
+        Some("audit") => agent::ponytail::PonytailView::Audit,
+        _ => agent::ponytail::PonytailView::Active,
+    };
+    let reuse_map = if matches!(ponytail_level, agent::ponytail::PonytailLevel::Off) {
+        String::new()
+    } else {
+        agent::ponytail::format_reuse_map(tc.canon_root, 2000)
+    };
+    let assembled = agent::prompts::assemble_with_ponytail(
         &agent::prompts::PromptContext {
             provider_kind: &runtime.kind,
             model: runtime.model.as_deref(),
@@ -2385,6 +2405,9 @@ fn execute_agent_turn(
         tc.docs,
         tc.profile,
         &skills_cat,
+        ponytail_level,
+        ponytail_view,
+        &reuse_map,
     );
 
     let req = llm::ChatRequest {
@@ -3512,6 +3535,55 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                     Ok(txt) => println!("{txt}"),
                     Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
                 },
+                "/ponytail" => match arg1.map(|s| s.to_ascii_lowercase()).as_deref() {
+                    None | Some("status") => {
+                        let lvl = cfg
+                            .get("ponytail.level")
+                            .and_then(|s| agent::ponytail::PonytailLevel::parse(s))
+                            .unwrap_or_else(|| agent::ponytail::resolve_default_level(&cfg));
+                        let view = cfg.get("ponytail.view").map(String::as_str).unwrap_or("active");
+                        println!("{}[ponytail]{} level={} view={}", p.accent, p.reset, lvl.as_str(), view);
+                    }
+                    Some("review") => {
+                        cfg.insert("ponytail.view".into(), "review".into());
+                        println!("{}[ponytail]{} view=review (read-only checklist active)", p.accent, p.reset);
+                    }
+                    Some("audit") => {
+                        cfg.insert("ponytail.view".into(), "audit".into());
+                        println!("{}[ponytail]{} view=audit (repo audit checklist active)", p.accent, p.reset);
+                    }
+                    Some(raw) => match agent::ponytail::PonytailLevel::parse(raw) {
+                        Some(lvl) => {
+                            cfg.insert("ponytail.level".into(), lvl.as_str().into());
+                            cfg.insert("ponytail.view".into(), "active".into());
+                            println!("{}[ponytail]{} level={} view=active", p.accent, p.reset, lvl.as_str());
+                        }
+                        None => println!("{}usage: /ponytail [off|lite|full|ultra|review|audit]{}", p.muted, p.reset),
+                    },
+                },
+                "/debt" => {
+                    let markers = tools::debt::scan_debt(&canon_root);
+                    println!("{}{}{}", p.text, term_safe(&tools::debt::format_debt_report(&markers)), p.reset);
+                }
+                "/projects" => {
+                    let ptxt = crate::data_dir(&cfg).join("projects.txt");
+                    let prune = arg1 == Some("prune");
+                    match crate::projects_list_and_prune(&ptxt, prune) {
+                        Ok((rows, removed)) if prune => {
+                            println!("{}[projects]{} pruned {removed} missing project(s); {} remaining", p.accent, p.reset, rows.len());
+                        }
+                        Ok((rows, _)) if rows.is_empty() => {
+                            println!("{}no registered projects yet{}", p.muted, p.reset);
+                        }
+                        Ok((rows, _)) => {
+                            for (id, path_str) in rows {
+                                let state = if Path::new(&path_str).exists() { "ok" } else { "missing" };
+                                println!("  {id} [{state}] {}", term_safe(&path_str));
+                            }
+                        }
+                        Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
+                    }
+                }
                 _ => println!("{}unknown command '{cmd}' (try /help){}", p.error, p.reset),
             }
             continue;

@@ -18,6 +18,7 @@ pub enum Event {
 }
 
 pub mod learning;
+pub mod ponytail;
 pub mod prompts;
 pub mod session;
 pub mod skills;
