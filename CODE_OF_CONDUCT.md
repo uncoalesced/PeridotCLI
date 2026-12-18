@@ -34,7 +34,7 @@ This Code of Conduct applies within all project spaces (GitHub repositories, iss
 Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the maintainer team at:
 
 ```text
-uncoalesced@gmail.com
+mail@uncoalesced.com
 ```
 
 All complaints are reviewed promptly and fairly. We respect the privacy and security of anyone who reports an incident. Project maintainers have the right and responsibility to remove, edit, or reject comments, commits, code, wiki edits, issues, and other contributions that violate this Code of Conduct.

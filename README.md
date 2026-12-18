@@ -3,20 +3,21 @@
 ```text
 ██████╗ ███████╗██████╗ ██╗██████╗  ██████╗ ████████╗
 ██╔══██╗██╔════╝██╔══██╗██║██╔══██╗██╔═══██╗╚══██╔══╝
-██████╔╝█████╗  ██████╔╝██║██║  ██║██║   ██║   ██║
-██╔═══╝ ██╔══╝  ██╔══██╗██║██║  ██║██║   ██║   ██║
-██║     ███████╗██║  ██║██║██████╔╝╚██████╔╝   ██║
-╚═╝     ╚══════╝╚═╝  ╚═╝╚═╝╚═════╝  ╚═════╝    ╚═╝
+██████╔╝█████╗  ██████╔╝██║██║  ██║██║   ██║   ██║   
+██╔═══╝ ██╔══╝  ██╔══██╗██║██║  ██║██║   ██║   ██║   
+██║     ███████╗██║  ██║██║██████╔╝╚██████╔╝   ██║   
+╚═╝     ╚══════╝╚═╝  ╚═╝╚═╝╚═════╝  ╚═════╝    ╚═╝   
 ```
 
 ### `PERIDOT CLI v0.1.0`: Local-First Terminal Coding Agent
 
 [![STATUS](https://img.shields.io/badge/VERSION-v0.1.0-00FF19?style=for-the-badge&labelColor=0a0a0a)](CHANGELOG.md)
-[![ZERO_DEPS](https://img.shields.io/badge/CRATES.IO-ZERO_DEPS-8C87C9?style=for-the-badge&labelColor=0a0a0a)](Cargo.toml)
+[![CRATES.IO](https://img.shields.io/badge/CRATES.IO-peridot--cli-8C87C9?style=for-the-badge&labelColor=0a0a0a)](https://crates.io/crates/peridot-cli)
+[![ZERO_DEPS](https://img.shields.io/badge/DEPS-ZERO-00FF19?style=for-the-badge&labelColor=0a0a0a)](Cargo.toml)
 [![TELEMETRY](https://img.shields.io/badge/TELEMETRY-ZERO-EF2D56?style=for-the-badge&labelColor=0a0a0a)](SECURITY.md)
 [![LICENSE](https://img.shields.io/badge/LICENSE-MIT-F19143?style=for-the-badge&labelColor=0a0a0a)](LICENSE)
 
-**Engineered by [uncoalesced](https://github.com/uncoalesced)**
+**Engineered by [uncoalesced](https://github.com/uncoalesced)** · Companion to [Peridot](https://github.com/uncoalesced/peridot)
 
 *A zero-dependency Rust coding agent (`peridot` / `prdt`) for Windows, Linux, macOS, and Android Termux with local GPU inference (`llama-server`), cloud API orchestration, project memory (`pmem`), and 100% on-device persona and skill learning.*
 
