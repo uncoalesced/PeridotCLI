@@ -1,8 +1,8 @@
 # Privacy Policy
 
-**Effective date:** December 11, 2026  
+**Effective date:** December 18, 2026  
 **Project:** Peridot CLI (`peridot`, `prdt`, `pmem-mcp`)  
-**Maintainer:** `uncoalesced` (`uncoalesced@gmail.com`)
+**Maintainer:** `uncoalesced` (`mail@uncoalesced.com`)
 
 ## 1. Plain Summary
 
@@ -119,5 +119,5 @@ All persistent Peridot state lives inside two user-visible locations:
 Questions, bug reports, or privacy audit requests about Peridot CLI can be sent to:
 
 ```text
-uncoalesced@gmail.com
+mail@uncoalesced.com
 ```
