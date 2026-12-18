@@ -28,8 +28,14 @@ Fields by type:
 
 - `--resume <id>`: walks backward from the last line through `parent` to `meta`.
 - `--resume <id>@<entry>`: walks from `<entry>` to `meta` and hangs new entries off `<entry>`, creating a branch without mutating earlier history.
-- `raw` replays only when the entry's `provider` matches the active provider.
+- `raw` replays only when the entry's `provider` matches the active provider (stripped automatically on cross-provider fallback).
 - The `session_search` tool searches `~/.prdt/sessions/*.jsonl` locally without external databases or network calls.
+
+## Checkpoints, Context Budgeting, and Traces
+
+- **Checkpoints (`<data_dir>/checkpoints/<id>/`):** Stored independently under a validated `checkpoint_id` (even when `[sessions] enabled = false`) so `/checkpoints`, `/restore <id>`, `/diff [id]`, and `/undo --changes` work across file edits without traversing or copying `is_secret_file` blobs.
+- **Usage & `/context`:** Per-turn API token counts (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`) are emitted via `Event::Usage` and tracked alongside `/context [budget|explain <section>]` section bytes and pruning statistics (`PruneStats`).
+- **Flight Recorder (`<data_dir>/traces/<run-id>.trace.jsonl`):** Stored in a sibling directory outside `sessions/` so `peridot sessions` and `session_search` stay clean. Disabled by default (`[trace] enabled = false`), scrubbed for secret shapes and `ctx.secret_vars` on both write and `peridot trace --export`.
 
 ## Privacy Note
 

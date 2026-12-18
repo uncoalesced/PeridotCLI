@@ -36,7 +36,7 @@ Peridot CLI splits across seven offline workspace crates (`Cargo.toml`, Rust 1.7
 |---|---|
 | `crates/json` (`pjson`) | Zero-dependency JSON parser and deterministic serializer |
 | `crates/llm` | Loopback HTTP (`127.0.0.1`) via `std::net::TcpStream` and cloud HTTPS via `curl` / `curl.exe` stdin config |
-| `crates/tools` | Sandboxed `read`, `write`, `edit`, `bash`, `grep`, `ls`, `find`, `plan`, `recall`, `memory_write`, `local_model`, `persona_memory`, `skill_manage`, `session_search` |
+| `crates/tools` | Sandboxed `read`, `write`, `edit`, `bash`, `grep`, `ls`, `find`, `plan`, `recall`, `memory_write`, `local_model`/`delegate`, `persona_memory`, `skill_manage`, `session_search`, `lsp_*`, `mcp__*`, checkpoints, SHA-256 |
 | `crates/agent` | Multi-turn loop, JSONL session branching, `HEART.md` / `MIND.md` / `USER.md` learning, `.usage.json` skill curation, `AGENTS.md` multi-root discovery |
 | `crates/pmem` | Repo-scoped project memory: AST/symbol indexer, git co-change graph, BM25 + Personalized PageRank RRF, `.pmd` verification |
 | `crates/pmem-mcp` | Stdio JSON-RPC MCP server exposing `pmem` to external clients |
@@ -101,9 +101,11 @@ After building (`cargo test --workspace`) or installing, Peridot keeps state und
     MIND.md           # cross-project instincts and durable facts (2,200 char budget)
   skills/
     .usage.json       # skill usage counts, pins, and 14d/30d stale/archive tracking
-  plugins/            # local extensions
-  memory/             # global project registry (projects.txt)
-  sessions/           # resumable & branchable JSONL transcripts
+  plugins/          # opt-in local plugins (<name>/plugin.json; disabled by default)
+  checkpoints/      # reversible workspace file snapshots (skips secret files)
+  traces/           # opt-in redacted flight recorder JSONL traces (`[trace] enabled`)
+  memory/           # global project registry (projects.txt)
+  sessions/         # resumable & branchable JSONL transcripts
   tmp/                # scratch logs and local engine output
 ```
 
@@ -174,8 +176,12 @@ Prompt layout defaults to a fixed 4-row bottom dock showing the active permissio
 | `/doctor` | Verify layout, engine, keys, accessibility state, and zero telemetry |
 | `/btw <question>` | Ask a one-shot side question without mutating session history |
 | `/new` / `/clear` | Start a fresh session |
-| `/undo` | Pop the last user/assistant exchange |
-| `/compact` | Summarize older turns to free context |
+| `/undo [--changes]` | Pop the last user/assistant exchange (with `--changes`, restore last file checkpoint) |
+| `/checkpoints` | List recorded reversible file checkpoints |
+| `/restore <id>` | Conflict-safe restore of files from checkpoint `<id>` |
+| `/diff [id]` | Show unified diff against a recorded checkpoint |
+| `/context [budget\|explain <section>]` | Inspect exact system prompt section bytes, pruning stats, and token usage |
+| `/compact` | Summarize older turns to free context (`[models.roles] summarizer` if configured) |
 | `/fork` | Branch current conversation into a new JSONL session |
 | `/export [file]` | Export conversation history as JSON inside the workspace |
 | `/reload` | Reload `config.toml`, `HEART.md`, `MIND.md`, `AGENTS.md`, `USER.md`, and skills |
@@ -226,9 +232,25 @@ Twenty-four built-in skills ship in `skills/` covering code review, debugging, p
 peridot exec --provider llama-server "summarize crates/pmem"
 peridot exec --plan "audit this repository"
 peridot exec --resume <id>@e3 "try another approach"
+peridot verify --strict --json
+peridot run task-graph.json
+peridot trace <run-id>
+peridot arena --prompt "fix clippy warnings" --candidates "nim:meta/llama-3.3-70b-instruct;anthropic:claude-sonnet-4-5"
 peridot sessions
 peridot memory status
+peridot memory audit
 ```
+
+### Opt-In Verification, Tracing, Router, LSP, MCP, and Plugins (`config.toml`)
+
+Multi-value config lists use `;` separators. Optional subsystems stay opt-in so offline local GPUs remain lightweight:
+
+- `[verify] enabled = false`: enable post-turn verification commands (`peridot verify` or `--verify`) with configurable `commands`, `allow_auto`, and `strict`.
+- `[trace] enabled = false`: write redacted flight recorder events (`tool_call`, `tool_result`, `usage`, `fallback`, `verify`, `final`, `session`, `error` frozen in `exec --json`) to `<data_dir>/traces/<run-id>.trace.jsonl`.
+- `[capabilities.<pattern>]` & `[models.roles]`: configure tier capability metadata, transient-error model routing, `delegate`, and `summarizer` model selection.
+- `[lsp.<NAME>]`: configure optional read-only `lsp_definition`, `lsp_references`, and `lsp_diagnostics` servers (`lsp_*` schemas are omitted when binaries are missing).
+- `[mcp.<NAME>]`: connect newline-delimited JSON-RPC 2.0 stdio MCP tools as `mcp__<server>__<tool>` (strictly gated on `Ask` by default; denied in `Plan` unless `read_only = true`).
+- `[plugins.<NAME>] enabled = true`: activate manifests under `~/.prdt/plugins/<name>/plugin.json` (disabled by default).
 
 `pmem-mcp` exposes `peridot_memory_recall`, `peridot_memory_focus`, `peridot_memory_query`, `peridot_memory_trace`, `peridot_memory_write`, `peridot_memory_status`, and `peridot_memory_compact` over stdio JSON-RPC (`docs/SESSIONS.md`, `docs/MEMORY.md`).
 
@@ -236,7 +258,7 @@ peridot memory status
 
 ## Honest Trade-Offs and Platform Status
 
-- **Live platform verification:** Full unit tests (`119` tests across 7 crates) and release builds ran on Windows x86_64. Linux (`x86_64-unknown-linux-gnu`) and macOS (`aarch64-apple-darwin`) targets compile cleanly with `cargo check --workspace --tests`; live PTY testing on Linux, macOS, and Android Termux depends on native target runs or GitHub Actions CI.
+- **Live platform verification:** Workspace unit/integration tests and release builds with zero `crates.io` dependencies pass on Windows x86_64; GitHub Actions CI covers Windows, Ubuntu, and macOS (`ci.yml` + `hygiene.yml`). Live PTY testing on Android Termux depends on native device runs.
 - **API keys on Unix:** Unlike Windows (which persists keys in User Environment variables), `peridot setup` on Linux, macOS, and Termux sets the key for the active process and prints an `export` line for your shell rc file rather than writing plain-text keys to dotfiles.
 
 ---
