@@ -11,6 +11,7 @@ pub mod gemini;
 pub mod http;
 pub mod models;
 pub mod openai;
+pub mod router;
 
 use pjson::Value;
 use std::fmt;
@@ -166,6 +167,18 @@ impl Message {
                     .collect::<Result<_, String>>()?,
             )),
             other => Err(format!("unknown message type {other:?}")),
+        }
+    }
+}
+
+/// Clear provider-specific raw blocks when switching between providers so Anthropic/Gemini never collide.
+pub fn sanitize_history_on_provider_switch(history: &mut [Message], old_kind: &str, new_kind: &str) {
+    if old_kind == new_kind {
+        return;
+    }
+    for m in history.iter_mut() {
+        if let Message::Assistant { raw, .. } = m {
+            *raw = None;
         }
     }
 }

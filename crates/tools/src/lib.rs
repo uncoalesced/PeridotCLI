@@ -207,7 +207,7 @@ pub fn decide_combined(
     if perm == PermissionMode::Auto && access == AccessLevel::Full {
         return Allow;
     }
-    if matches!(tool, "plan" | "recall" | "local_model" | "session_search") {
+    if matches!(tool, "plan" | "recall" | "local_model" | "delegate" | "session_search") {
         return Allow;
     }
     if matches!(tool, "read" | "grep" | "ls" | "find") {
@@ -286,6 +286,8 @@ pub struct Ctx {
     pub memory_handler: Option<Box<dyn Fn(&str, &Value) -> Result<String, String>>>,
     /// Optional handler for `local_model` delegation (cloud orchestrator -> local GPU model).
     pub local_model_handler: Option<Box<dyn Fn(&str, Option<&str>) -> Result<String, String>>>,
+    /// Optional handler for `delegate(role, prompt, system?)` role-based model routing.
+    pub delegate_handler: Option<Box<dyn Fn(&str, &str, Option<&str>) -> Result<String, String>>>,
     /// Require interactive approval before agent mutates global persona memory or skills.
     pub learning_write_approval: bool,
     /// Optional handler for `persona_memory`, `skill_manage`, and `session_search` tools.
@@ -382,6 +384,7 @@ impl Ctx {
             protect_secrets: true,
             memory_handler: None,
             local_model_handler: None,
+            delegate_handler: None,
             learning_write_approval: true,
             learning_handler: None,
             checkpoint: None,
@@ -624,6 +627,12 @@ pub fn specs() -> Vec<(&'static str, &'static str, Value)> {
                 ("prompt", "string", "Self-contained prompt and context for the local model"),
                 ("system", "string", "Optional system instruction for the local model"),
             ], &["prompt"])),
+        ("delegate", "Delegate a self-contained subtask to a configured model role (planner, coder, reviewer, summarizer, or local).",
+            schema(&[
+                ("role", "string", "Configured role name (e.g. planner, coder, reviewer, summarizer, or local)"),
+                ("prompt", "string", "Self-contained prompt and context for the delegated model"),
+                ("system", "string", "Optional system instruction for the delegated model"),
+            ], &["role", "prompt"])),
         ("persona_memory", "Add, patch, or remove durable cross-project facts in MIND.md or USER.md (declarative facts only, never imperative rules).",
             schema(&[
                 ("action", "string", "add | patch | remove"),
@@ -755,9 +764,22 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
             ctx.check(name, &ctx.root, name)?;
             let prompt = arg(args, "prompt")?;
             let system = args.get("system").and_then(|v| v.as_str());
-            match &ctx.local_model_handler {
-                Some(h) => h(prompt, system),
-                None => Err("local_model delegation is unavailable (no local engine configured)".into()),
+            if let Some(h) = &ctx.local_model_handler {
+                h(prompt, system)
+            } else if let Some(h) = &ctx.delegate_handler {
+                h("local", prompt, system)
+            } else {
+                Err("local_model delegation is unavailable (no local engine configured)".into())
+            }
+        }
+        "delegate" => {
+            let role = arg(args, "role")?;
+            ctx.check(name, &ctx.root, &format!("delegate({role})"))?;
+            let prompt = arg(args, "prompt")?;
+            let system = args.get("system").and_then(|v| v.as_str());
+            match &ctx.delegate_handler {
+                Some(h) => h(role, prompt, system),
+                None => Err("delegate delegation is unavailable (no role router configured)".into()),
             }
         }
         "persona_memory" | "skill_manage" | "session_search" => {
@@ -1517,5 +1539,37 @@ mod tests {
         // bash() preserves truncation formatting.
         let formatted = bash(&c, print_big, 10).unwrap();
         assert!(formatted.starts_with("exit code 0 (output truncated, full output: "));
+    }
+
+    #[test]
+    fn delegate_tool_passes_decide_combined_and_dispatches() {
+        use AccessLevel as A;
+        use Decision::*;
+        use PermissionMode as P;
+
+        assert_eq!(decide_combined(P::Plan, A::Strict, "delegate", true, None), Allow);
+        assert_eq!(decide_combined(P::Manual, A::Auto, "delegate", true, None), Allow);
+        assert_eq!(decide_combined(P::AcceptEdits, A::Auto, "delegate", false, None), Allow);
+
+        assert!(specs().iter().any(|(n, _, _)| *n == "delegate"));
+
+        let mut c = ctx("delegate-tool", Mode::ReadOnly);
+        let unconfigured = run(&c, "delegate", &a(r#"{"role":"reviewer","prompt":"check diff"}"#)).unwrap_err();
+        assert!(unconfigured.contains("unavailable"));
+
+        c.delegate_handler = Some(Box::new(|role, prompt, sys| {
+            Ok(format!("role={role} sys={} prompt={prompt}", sys.unwrap_or("none")))
+        }));
+        let out = run(
+            &c,
+            "delegate",
+            &a(r#"{"role":"planner","prompt":"design X","system":"be concise"}"#),
+        )
+        .unwrap();
+        assert_eq!(out, "role=planner sys=be concise prompt=design X");
+
+        // local_model falls back to delegate("local", ...) when local_model_handler is None
+        let local_out = run(&c, "local_model", &a(r#"{"prompt":"ping"}"#)).unwrap();
+        assert_eq!(local_out, "role=local sys=none prompt=ping");
     }
 }
