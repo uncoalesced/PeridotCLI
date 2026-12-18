@@ -18,8 +18,11 @@ use std::time::{Duration, Instant};
 
 pub mod checkpoint;
 pub mod debt;
+pub mod hooks;
 pub mod mcp;
+pub mod rea;
 pub mod sha256;
+pub mod win_job;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -236,10 +239,10 @@ pub fn decide_combined(
     if perm == PermissionMode::Auto && access == AccessLevel::Full {
         return Allow;
     }
-    if matches!(tool, "plan" | "recall" | "local_model" | "delegate" | "session_search") {
+    if matches!(tool, "plan" | "recall" | "local_model" | "delegate" | "session_search" | "discover_tools" | "subagent") {
         return Allow;
     }
-    if matches!(tool, "read" | "grep" | "ls" | "find") {
+    if matches!(tool, "read" | "grep" | "ls" | "find" | "inspect_binary") {
         if inside {
             return Allow;
         }
@@ -329,6 +332,10 @@ pub struct Ctx {
     pub mcp_policies: BTreeMap<String, mcp::McpToolPolicy>,
     /// Optional handler for `mcp__*` tools.
     pub mcp_handler: Option<Box<dyn Fn(&str, &Value) -> Result<String, String>>>,
+    /// Optional handler for orchestrator `subagent` tool (`read-only` or isolated `worktree`).
+    pub subagent_handler: Option<Box<dyn Fn(&Value) -> Result<String, String>>>,
+    /// Optional handler for progressive `discover_tools` search when > 12 MCP tools exist.
+    pub discover_tools_handler: Option<Box<dyn Fn(&str) -> Result<String, String>>>,
     /// Exit code of the latest `bash` tool execution (cleared at the start of `tools::run`).
     pub last_bash_exit_code: RefCell<Option<i32>>,
 }
@@ -428,6 +435,8 @@ impl Ctx {
             decision_hook: None,
             mcp_policies: BTreeMap::new(),
             mcp_handler: None,
+            subagent_handler: None,
+            discover_tools_handler: None,
             last_bash_exit_code: RefCell::new(None),
         })
     }
@@ -744,6 +753,15 @@ pub fn specs() -> Vec<(&'static str, &'static str, Value)> {
                 ("query", "string", "Keywords to search across previous conversations"),
                 ("limit", "integer", "Max matching sessions to return (default 5)"),
             ], &["query"])),
+        ("inspect_binary", "Inspect ELF/PE/Mach-O/GGUF/Safetensors/ZIP/ASAR headers within a bounded 64 KiB window.",
+            schema(&[("path", "string", "Path to binary or artifact")], &["path"])),
+        ("discover_tools", "Search extended MCP tools when more than 12 external tools are connected.",
+            schema(&[("query", "string", "Keywords matching tool name or description")], &["query"])),
+        ("subagent", "Run an isolated read-only or detached git-worktree child agent subtask.",
+            schema(&[
+                ("prompt", "string", "Self-contained task brief for the child agent"),
+                ("mode", "string", "read-only | worktree (default read-only)"),
+            ], &["prompt"])),
     ]
 }
 
@@ -1009,6 +1027,31 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                 .join("\n");
             *ctx.plan.borrow_mut() = plan;
             Ok(if text.is_empty() { "(plan cleared)".into() } else { text })
+        }
+        "inspect_binary" => {
+            let p = ctx.resolve_for_read(arg(args, "path")?)?;
+            ctx.check("inspect_binary", &p, &format!("inspect_binary {}", show(&p)))?;
+            let val = rea::inspect_binary(&p)?;
+            Ok(pjson::dumps(&val))
+        }
+        "discover_tools" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            ctx.check("discover_tools", &ctx.root, "discover_tools")?;
+            match &ctx.discover_tools_handler {
+                Some(h) => h(q),
+                None => Ok("[]".into()),
+            }
+        }
+        "subagent" => {
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("read-only");
+            if mode == "worktree" && ctx.permission_mode == PermissionMode::Plan {
+                return Err("denied: subagent mode 'worktree' is blocked in plan mode".into());
+            }
+            ctx.check("subagent", &ctx.root, &format!("subagent mode={mode}"))?;
+            match &ctx.subagent_handler {
+                Some(h) => h(args),
+                None => Err("subagent handler is not active in this mode".into()),
+            }
         }
         name if name.starts_with("mcp__") => {
             ctx.check(name, &ctx.root, &format!("mcp tool {name}"))?;

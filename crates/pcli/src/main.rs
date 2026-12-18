@@ -1,6 +1,7 @@
 // Engineered by uncoalesced
 //! `peridot` binary: interactive terminal UI (`peridot`), `setup`, `doctor`, `config`, `skills`, `exec`, `sessions`, `memory`.
 
+mod acp;
 mod arena;
 mod engine;
 mod home;
@@ -383,11 +384,15 @@ pub(crate) fn build_tool_specs(
     let has_delegate = engine::has_distinct_delegate_role(cfg, active_name, active_kind, active_model);
     let mut list = agent::tool_specs(extra);
     if is_local {
-        list.retain(|t| t.name != "local_model");
+        list.retain(|t| t.name != "local_model" && t.name != "subagent");
+    }
+    if orchestrate::current_subagent_depth() >= 1 {
+        list.retain(|t| t.name != "subagent");
     }
     if !has_delegate {
         list.retain(|t| t.name != "delegate");
     }
+    list.retain(|t| t.name != "discover_tools");
     list
 }
 
@@ -400,7 +405,7 @@ pub(crate) fn build_exec_tool_specs(
 ) -> Vec<llm::ToolSpec> {
     let mut list = build_tool_specs(cfg, active_name, active_kind, active_model);
     if no_delegate {
-        list.retain(|t| t.name != "local_model" && t.name != "delegate");
+        list.retain(|t| t.name != "local_model" && t.name != "delegate" && t.name != "subagent");
     }
     list
 }
@@ -468,14 +473,31 @@ pub(crate) fn mcp_tool_specs(mgr: Option<&std::rc::Rc<tools::mcp::McpManager>>) 
     let Some(mgr) = mgr else {
         return Vec::new();
     };
-    mgr.tools()
+    let all: Vec<llm::ToolSpec> = mgr
+        .tools()
         .into_iter()
         .map(|t| llm::ToolSpec {
             name: t.exposed_name.clone(),
             description: t.description.clone(),
             parameters: t.parameters.clone(),
         })
-        .collect()
+        .collect();
+    if all.len() > tools::rea::PROGRESSIVE_MCP_THRESHOLD {
+        // Expose a compact hot slice + discover_tools instead of dumping >12 schemas.
+        let mut slice: Vec<llm::ToolSpec> = all.into_iter().take(6).collect();
+        slice.push(llm::ToolSpec {
+            name: "discover_tools".into(),
+            description: "Search extended MCP tools when more than 12 external tools are connected.".into(),
+            parameters: obj([
+                ("type", "object".into()),
+                ("properties", obj([("query", obj([("type", "string".into()), ("description", "Keywords".into())]))])),
+                ("required", Value::Arr(vec!["query".into()])),
+            ]),
+        });
+        slice
+    } else {
+        all
+    }
 }
 
 pub(crate) fn wire_ctx_handlers(
@@ -491,6 +513,53 @@ pub(crate) fn wire_ctx_handlers(
     let on = |k: &str| cfg.get(k).map(|v| v != "false").unwrap_or(true);
     ctx.secret_vars.extend(custom_env_keys(cfg));
     ctx.protect_secrets = on("tools.protect_secrets");
+    if let Some(ref mgr) = mcp_manager {
+        let mgr_d = std::rc::Rc::clone(mgr);
+        ctx.discover_tools_handler = Some(Box::new(move |query| {
+            let entries: Vec<(String, String)> = mgr_d
+                .tools()
+                .into_iter()
+                .map(|t| (t.exposed_name.clone(), t.description.clone()))
+                .collect();
+            let refs: Vec<(&str, &str)> = entries
+                .iter()
+                .map(|(n, d)| (n.as_str(), d.as_str()))
+                .collect();
+            let hits = tools::rea::discover_tools(query, &refs, 10);
+            Ok(pjson::dumps(&Value::Arr(hits)))
+        }));
+    }
+    if enable_local_delegate && orchestrate::current_subagent_depth() < 1 {
+        let sub_root = ctx.root.clone();
+        let sub_cfg = cfg.clone();
+        let sub_scratch = ctx.scratch.clone();
+        ctx.subagent_handler = Some(Box::new(move |args| {
+            let prompt = args.get("prompt").and_then(|v| v.as_str()).ok_or("missing 'prompt'")?;
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("read-only");
+            if mode == "worktree" {
+                let val = orchestrate::run_worktree_subagent(&sub_root, prompt, &sub_cfg, &sub_scratch, None)?;
+                Ok(pjson::dumps(&val))
+            } else {
+                let graph = orchestrate::TaskGraph {
+                    tasks: vec![orchestrate::TaskNode {
+                        id: "sub1".into(),
+                        role: "worker".into(),
+                        prompt: prompt.to_string(),
+                        deps: Vec::new(),
+                        provider: None,
+                        model: None,
+                        base_url: None,
+                        max_turns: 8,
+                        max_tokens: None,
+                        timeout_s: 120,
+                        required_keys: Vec::new(),
+                    }],
+                };
+                let res = orchestrate::run_graph(&graph, &sub_root, &sub_cfg, 1, None)?;
+                Ok(pjson::dumps(&res.to_json()))
+            }
+        }));
+    }
     if mem_cfg.enabled {
         let mem_root = ctx.root.clone();
         let mem_sessions = data_dir(cfg).join("sessions");
@@ -1534,6 +1603,20 @@ fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir().unwrap_or_default();
     match argv.first().map(String::as_str) {
+        Some("--acp") => {
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let res = acp::serve_stdio(stdin.lock(), stdout.lock(), |_sid, prompt| {
+                Ok(format!("peridot-acp received: {prompt}"))
+            });
+            match res {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("peridot acp: {}", term_safe(&e));
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("setup") => match setup::run_wizard(argv.get(1).map(String::as_str), &cwd) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
