@@ -3,7 +3,7 @@
 //! thinking blocks go back unchanged, as the API requires.
 
 use crate::defaults::ANTHROPIC_VERSION;
-use crate::{api_error, check_model, http, parse_body, ChatRequest, ChatResponse, LlmError, Message, Provider, Stop, ToolCall};
+use crate::{api_error, build_usage, check_model, http, opt_u64, parse_body, ChatRequest, ChatResponse, LlmError, Message, Provider, Stop, ToolCall};
 use pjson::{obj, Value};
 
 pub struct Anthropic {
@@ -144,7 +144,14 @@ pub fn parse_reply(v: &Value) -> Result<ChatResponse, String> {
         Some(other) => Stop::Other(other.to_string()),
         None => Stop::Other("missing stop_reason".into()),
     };
-    Ok(ChatResponse { text, tool_calls, stop, raw: Some(Value::Arr(content.clone())) })
+    let usage = v.get("usage").and_then(|u| {
+        build_usage(
+            opt_u64(u.get("input_tokens")),
+            opt_u64(u.get("output_tokens")),
+            opt_u64(u.get("cache_read_input_tokens")),
+        )
+    });
+    Ok(ChatResponse { text, tool_calls, stop, raw: Some(Value::Arr(content.clone())), usage })
 }
 
 impl Provider for Anthropic {
@@ -255,5 +262,26 @@ mod tests {
         let b2 = build_body(&custom, "claude-opus-5-5");
         assert_eq!(b2.get("thinking").unwrap().get("budget_tokens").unwrap().as_int(), Some(3072));
         assert!(b2.get("output_config").is_none(), "invalid effort must not be sent verbatim");
+    }
+
+    #[test]
+    fn usage_parsing_handles_present_missing_and_negative() {
+        let with_usage = r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":120,"output_tokens":45,"cache_read_input_tokens":80}}"#;
+        let (url, h) = mock::serve_once(200, with_usage);
+        let r = Anthropic::new(&url, "claude-opus-5-5", KEY.into()).unwrap().chat(&req()).unwrap();
+        h.join().unwrap();
+        assert_eq!(r.usage, Some(crate::Usage { input: 120, output: 45, cached_input: Some(80) }));
+
+        let without_usage = r#"{"id":"msg_2","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn"}"#;
+        let (url, h) = mock::serve_once(200, without_usage);
+        let r2 = Anthropic::new(&url, "claude-opus-5-5", KEY.into()).unwrap().chat(&req()).unwrap();
+        h.join().unwrap();
+        assert_eq!(r2.usage, None);
+
+        let neg_usage = r#"{"id":"msg_3","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":-5,"output_tokens":-1,"cache_read_input_tokens":-2}}"#;
+        let (url, h) = mock::serve_once(200, neg_usage);
+        let r3 = Anthropic::new(&url, "claude-opus-5-5", KEY.into()).unwrap().chat(&req()).unwrap();
+        h.join().unwrap();
+        assert_eq!(r3.usage, None);
     }
 }

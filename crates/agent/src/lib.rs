@@ -11,6 +11,7 @@ Use the tools to read, search, edit and run things; prefer small, exact edits. A
 pub enum Event {
     ToolCall { name: String, args: String },
     ToolResult { name: String, ok: bool, content: String },
+    Usage { turn: usize, input: u64, output: u64, cached_input: Option<u64> },
     Final(String),
 }
 
@@ -188,9 +189,17 @@ pub fn run(
         on_message(&m);
         req.messages.push(m);
     };
-    for _ in 0..max_turns {
+    for turn_idx in 0..max_turns {
         let pruned = prune_request_for_model(&req);
         let resp = provider.chat(&pruned).map_err(|e| e.to_string())?;
+        if let Some(u) = resp.usage {
+            on_event(&Event::Usage {
+                turn: turn_idx + 1,
+                input: u.input,
+                output: u.output,
+                cached_input: u.cached_input,
+            });
+        }
         let (calls, text, stop) = (resp.tool_calls.clone(), resp.text.clone(), resp.stop.clone());
         push(&mut req, resp.into_message());
         if calls.is_empty() {
@@ -276,8 +285,9 @@ mod tests {
                     tool_calls: vec![ToolCall { id: "1".into(), name: "ls".into(), args: pjson::parse("{}").unwrap() }],
                     stop: Stop::ToolUse,
                     raw: None,
+                    usage: None,
                 },
-                ChatResponse { text: "ok".into(), tool_calls: vec![], stop: Stop::End, raw: None },
+                ChatResponse { text: "ok".into(), tool_calls: vec![], stop: Stop::End, raw: None, usage: None },
             ]),
             seen: RefCell::new(vec![]),
         };
@@ -322,8 +332,9 @@ mod tests {
                     ],
                     stop: Stop::ToolUse,
                     raw: None,
+                    usage: None,
                 },
-                ChatResponse { text: "It says peridot.".into(), tool_calls: vec![], stop: Stop::End, raw: None },
+                ChatResponse { text: "It says peridot.".into(), tool_calls: vec![], stop: Stop::End, raw: None, usage: None },
             ]),
             seen: RefCell::new(vec![]),
         };
@@ -354,6 +365,7 @@ mod tests {
             tool_calls: vec![ToolCall { id: "1".into(), name: "grep".into(), args: pjson::parse(r#"{"pattern":"x"}"#).unwrap() }],
             stop: Stop::ToolUse,
             raw: None,
+            usage: None,
         };
         let p = Scripted { replies: RefCell::new(vec![call.clone(), call]), seen: RefCell::new(vec![]) };
         assert_eq!(run(&p, &ctx, req("loop", true), 2, &mut |_| {}, &mut |_| {}).unwrap_err(), "no final answer after 2 turns");
@@ -411,5 +423,42 @@ mod tests {
             Message::ToolResults(rs) => assert_eq!(rs[0].content.len(), orig_first_len),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn emits_per_turn_usage_events() {
+        let d = workspace("agent-usage");
+        std::fs::write(d.join("a.txt"), "hi").unwrap();
+        let ctx = tools::Ctx::new(&d, tools::Mode::ReadOnly, d.join(".s"), Box::new(|_| false)).unwrap();
+        let p = Scripted {
+            replies: RefCell::new(vec![
+                ChatResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall { id: "1".into(), name: "read".into(), args: pjson::parse(r#"{"path":"a.txt"}"#).unwrap() }],
+                    stop: Stop::ToolUse,
+                    raw: None,
+                    usage: Some(llm::Usage { input: 100, output: 12, cached_input: Some(40) }),
+                },
+                ChatResponse {
+                    text: "done".into(),
+                    tool_calls: vec![],
+                    stop: Stop::End,
+                    raw: None,
+                    usage: Some(llm::Usage { input: 240, output: 18, cached_input: None }),
+                },
+            ]),
+            seen: RefCell::new(vec![]),
+        };
+        let mut events = Vec::new();
+        let out = run(&p, &ctx, req("read", true), 4, &mut |e| events.push(e.clone()), &mut |_| {}).unwrap();
+        assert_eq!(out, "done");
+        assert_eq!(
+            events[0],
+            Event::Usage { turn: 1, input: 100, output: 12, cached_input: Some(40) }
+        );
+        assert_eq!(
+            events[3],
+            Event::Usage { turn: 2, input: 240, output: 18, cached_input: None }
+        );
     }
 }

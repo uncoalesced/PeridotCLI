@@ -325,6 +325,18 @@ fn event_json(e: &agent::Event) -> Value {
             ("ok", (*ok).into()),
             ("content", content.as_str().into()),
         ]),
+        agent::Event::Usage { turn, input, output, cached_input } => {
+            let mut v = obj([
+                ("type", "usage".into()),
+                ("turn", Value::Int(*turn as i64)),
+                ("input", Value::Int(*input as i64)),
+                ("output", Value::Int(*output as i64)),
+            ]);
+            if let Some(c) = cached_input {
+                v.set("cached_input", Value::Int(*c as i64));
+            }
+            v
+        }
         agent::Event::Final(t) => obj([("type", "final".into()), ("text", t.as_str().into())]),
     }
 }
