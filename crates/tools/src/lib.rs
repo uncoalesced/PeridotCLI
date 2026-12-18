@@ -428,6 +428,11 @@ impl Ctx {
         self.check_cmd(tool, path, what, None)
     }
 
+    /// Authorizes an unconfigured verification bash command using the active permission policy.
+    pub fn authorize_bash(&self, cmd: &str) -> Result<(), String> {
+        self.check_cmd("bash", &self.root, &format!("verify: {cmd}"), Some(cmd))
+    }
+
     fn check_cmd(&self, tool: &str, path: &Path, what: &str, bash_cmd: Option<&str>) -> Result<(), String> {
         let mut d = decide_combined(
             self.permission_mode,
@@ -925,7 +930,19 @@ fn grep(root: &Path, p: &Path, pat: &str, skip_secrets: bool, hits: &mut Vec<Str
     }
 }
 
-fn bash(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<String, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BashOutput {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub output: String,
+    pub full_output_path: Option<PathBuf>,
+    pub duration_ms: u64,
+}
+
+static BASH_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Execute a shell command in `ctx.root` with secret scrubbing and timeout tree-kill.
+pub fn bash_exec(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<BashOutput, String> {
     #[cfg(windows)]
     let mut c = {
         use std::os::windows::process::CommandExt;
@@ -945,6 +962,7 @@ fn bash(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<String, String> {
     for var in &ctx.secret_vars {
         c.env_remove(var);
     }
+    let start = Instant::now();
     let mut child = c
         .current_dir(&ctx.root)
         .stdin(Stdio::null())
@@ -985,12 +1003,12 @@ fn bash(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<String, String> {
     };
     let out_t = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
     let err_t = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
-    let start = Instant::now();
+    let wait_start = Instant::now();
     let status = loop {
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
             break Some(s);
         }
-        if start.elapsed() > Duration::from_secs(timeout_s) {
+        if wait_start.elapsed() > Duration::from_secs(timeout_s) {
             // Kill the whole tree: grandchildren would otherwise hold the pipes open past the timeout.
             #[cfg(windows)]
             let _ = Command::new("taskkill")
@@ -1011,27 +1029,70 @@ fn bash(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<String, String> {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let mut out = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned();
+    let duration_ms = start.elapsed().as_millis() as u64;
+    let mut output = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned();
     let err = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).into_owned();
     if !err.is_empty() {
-        out.push_str(if out.is_empty() { "" } else { "\n" });
-        out.push_str(&err);
+        output.push_str(if output.is_empty() { "" } else { "\n" });
+        output.push_str(&err);
     }
-    let head = match status {
-        Some(s) => format!("exit code {}", s.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into())),
-        None => format!("timed out after {timeout_s}s"),
+    let (exit_code, timed_out) = match status {
+        Some(s) => (s.code(), false),
+        None => (None, true),
     };
-    if out.chars().count() > MAX_OUT {
+    let full_output_path = if output.chars().count() > MAX_OUT {
         let _ = fs::create_dir_all(&ctx.scratch);
-        let f = ctx.scratch.join(format!("bash-{}.txt", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
-        let saved = fs::write(&f, &out).is_ok();
-        let chars: Vec<char> = out.chars().collect();
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let seq = BASH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let f = ctx.scratch.join(format!("bash-{millis}-{pid}-{seq}.txt"));
+        if fs::write(&f, &output).is_ok() {
+            Some(f)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(BashOutput {
+        exit_code,
+        timed_out,
+        output,
+        full_output_path,
+        duration_ms,
+    })
+}
+
+fn bash(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<String, String> {
+    let res = bash_exec(ctx, cmd, timeout_s)?;
+    let head = if res.timed_out {
+        format!("timed out after {timeout_s}s")
+    } else {
+        format!(
+            "exit code {}",
+            res.exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "?".into())
+        )
+    };
+    if res.output.chars().count() > MAX_OUT {
+        let chars: Vec<char> = res.output.chars().collect();
         let half = MAX_OUT / 2;
-        let cut: String = chars[..half].iter().chain(['\n', '…', '\n'].iter()).chain(chars[chars.len() - half..].iter()).collect();
-        let note = if saved { format!("full output: {}", show(&f)) } else { "full output not saved".into() };
+        let cut: String = chars[..half]
+            .iter()
+            .chain(['\n', '…', '\n'].iter())
+            .chain(chars[chars.len() - half..].iter())
+            .collect();
+        let note = match &res.full_output_path {
+            Some(f) => format!("full output: {}", show(f)),
+            None => "full output not saved".into(),
+        };
         return Ok(format!("{head} (output truncated, {note})\n{cut}"));
     }
-    Ok(format!("{head}\n{out}"))
+    Ok(format!("{head}\n{}", res.output))
 }
 
 #[cfg(test)]
@@ -1392,5 +1453,69 @@ mod tests {
         // Auto + Full unlocks all
         assert_eq!(decide_combined(P::Auto, A::Full, "write", false, None), Allow);
         assert_eq!(decide_combined(P::Auto, A::Full, "bash", true, Some("rm -rf x")), Allow);
+    }
+
+    #[test]
+    fn bash_exec_captures_exit_code_timing_and_unique_temp_files() {
+        let c = ctx("bash-exec", Mode::Yolo);
+        let ok = bash_exec(&c, "echo structured", 10).unwrap();
+        assert_eq!(ok.exit_code, Some(0));
+        assert!(!ok.timed_out);
+        assert!(ok.output.contains("structured"), "{:?}", ok.output);
+        assert!(ok.full_output_path.is_none());
+
+        #[cfg(windows)]
+        let fail_cmd = "exit /b 7";
+        #[cfg(not(windows))]
+        let fail_cmd = "exit 7";
+        let fail = bash_exec(&c, fail_cmd, 10).unwrap();
+        assert_eq!(fail.exit_code, Some(7));
+        assert!(!fail.timed_out);
+
+        #[cfg(windows)]
+        let timeout_cmd = "ping -n 5 127.0.0.1 >NUL";
+        #[cfg(not(windows))]
+        let timeout_cmd = "sleep 5";
+        let timed = bash_exec(&c, timeout_cmd, 1).unwrap();
+        assert!(timed.timed_out);
+        assert_eq!(timed.exit_code, None);
+        assert!(timed.duration_ms >= 900, "duration_ms={}", timed.duration_ms);
+
+        // Large outputs get collision-safe temp filenames across sequential and parallel calls.
+        let big_file = c.root.join("big_out.txt");
+        fs::write(&big_file, "x".repeat(MAX_OUT + 500)).unwrap();
+        #[cfg(windows)]
+        let print_big = "type big_out.txt";
+        #[cfg(not(windows))]
+        let print_big = "cat big_out.txt";
+
+        let r1 = bash_exec(&c, print_big, 10).unwrap();
+        let r2 = bash_exec(&c, print_big, 10).unwrap();
+        let p1 = r1.full_output_path.expect("r1 should spill full output");
+        let p2 = r2.full_output_path.expect("r2 should spill full output");
+        assert_ne!(p1, p2);
+        let pid_tag = format!("-{}-", std::process::id());
+        assert!(p1.file_name().unwrap().to_string_lossy().contains(&pid_tag));
+        assert!(p2.file_name().unwrap().to_string_lossy().contains(&pid_tag));
+        assert!(p1.exists() && p2.exists());
+
+        // Parallel calls also produce distinct files.
+        let root_a = c.root.clone();
+        let scratch_a = c.scratch.clone();
+        let root_b = c.root.clone();
+        let scratch_b = c.scratch.clone();
+        let t1 = std::thread::spawn(move || {
+            let cx = Ctx::new(&root_a, Mode::Yolo, scratch_a, Box::new(|_| false)).unwrap();
+            bash_exec(&cx, print_big, 10).unwrap().full_output_path.unwrap()
+        });
+        let t2 = std::thread::spawn(move || {
+            let cx = Ctx::new(&root_b, Mode::Yolo, scratch_b, Box::new(|_| false)).unwrap();
+            bash_exec(&cx, print_big, 10).unwrap().full_output_path.unwrap()
+        });
+        assert_ne!(t1.join().unwrap(), t2.join().unwrap());
+
+        // bash() preserves truncation formatting.
+        let formatted = bash(&c, print_big, 10).unwrap();
+        assert!(formatted.starts_with("exit code 0 (output truncated, full output: "));
     }
 }

@@ -12,12 +12,14 @@ pub enum Event {
     ToolCall { name: String, args: String },
     ToolResult { name: String, ok: bool, content: String },
     Usage { turn: usize, input: u64, output: u64, cached_input: Option<u64> },
+    Verify { state: String, checks: Vec<verify::VerifyCheckResult> },
     Final(String),
 }
 
 pub mod learning;
 pub mod session;
 pub mod skills;
+pub mod verify;
 
 /// `extra = false` leaves out ls, find and plan (`[tools] extra` in config).
 pub fn tool_specs(extra: bool) -> Vec<ToolSpec> {
@@ -174,13 +176,32 @@ fn prune_request_for_model(req: &ChatRequest) -> ChatRequest {
     out
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    pub verify: Option<verify::VerifyConfig>,
+    pub interactive_verify_approve: bool,
+}
+
 /// Run the loop on `req` (history and new prompt already in `req.messages`).
 /// `on_message` sees every message the loop adds, for session files.
 pub fn run(
     provider: &dyn Provider,
     ctx: &tools::Ctx,
+    req: ChatRequest,
+    max_turns: usize,
+    on_event: &mut dyn FnMut(&Event),
+    on_message: &mut dyn FnMut(&Message),
+) -> Result<String, String> {
+    run_with_options(provider, ctx, req, max_turns, &RunOptions::default(), on_event, on_message)
+}
+
+/// Run the loop with optional verification gate settings.
+pub fn run_with_options(
+    provider: &dyn Provider,
+    ctx: &tools::Ctx,
     mut req: ChatRequest,
     max_turns: usize,
+    opts: &RunOptions,
     on_event: &mut dyn FnMut(&Event),
     on_message: &mut dyn FnMut(&Message),
 ) -> Result<String, String> {
@@ -189,6 +210,10 @@ pub fn run(
         on_message(&m);
         req.messages.push(m);
     };
+    let mut mutated_this_turn = false;
+    let mut needs_verify = false;
+    let mut repairs_used = 0usize;
+
     for turn_idx in 0..max_turns {
         let pruned = prune_request_for_model(&req);
         let resp = provider.chat(&pruned).map_err(|e| e.to_string())?;
@@ -203,15 +228,43 @@ pub fn run(
         let (calls, text, stop) = (resp.tool_calls.clone(), resp.text.clone(), resp.stop.clone());
         push(&mut req, resp.into_message());
         if calls.is_empty() {
-            return match stop {
+            match stop {
                 Stop::End => {
+                    if let Some(vcfg) = opts.verify.as_ref().filter(|v| v.enabled) {
+                        if mutated_this_turn || needs_verify {
+                            let rep = verify::run_verify(ctx, vcfg, opts.interactive_verify_approve);
+                            on_event(&Event::Verify {
+                                state: rep.state.as_str().to_string(),
+                                checks: rep.checks.clone(),
+                            });
+                            if rep.state == verify::VerifyState::Failed {
+                                if repairs_used < vcfg.repair_budget && turn_idx + 1 < max_turns {
+                                    repairs_used += 1;
+                                    needs_verify = true;
+                                    mutated_this_turn = false;
+                                    push(
+                                        &mut req,
+                                        Message::User(format!(
+                                            "[verification failed]\n{}",
+                                            verify::format_failure(&rep)
+                                        )),
+                                    );
+                                    continue;
+                                }
+                                return Err(format!(
+                                    "verification FAILED: {}",
+                                    verify::format_failure(&rep)
+                                ));
+                            }
+                        }
+                    }
                     on_event(&Event::Final(text.clone()));
-                    Ok(text)
+                    return Ok(text);
                 }
-                Stop::MaxTokens => Err(format!("reply cut off at max_tokens ({max_tokens}); partial text: {text}")),
-                Stop::ToolUse => Err("model reported tool use but sent no tool calls".into()),
-                Stop::Other(why) => Err(format!("model stopped: {why}")),
-            };
+                Stop::MaxTokens => return Err(format!("reply cut off at max_tokens ({max_tokens}); partial text: {text}")),
+                Stop::ToolUse => return Err("model reported tool use but sent no tool calls".into()),
+                Stop::Other(why) => return Err(format!("model stopped: {why}")),
+            }
         }
         let mut results = Vec::new();
         for c in calls {
@@ -223,7 +276,17 @@ pub fn run(
                 Err(format!("unknown tool '{}'", c.name))
             };
             let (ok, content) = match r {
-                Ok(s) => (true, s),
+                Ok(s) => {
+                    if c.name == "write" || c.name == "edit" {
+                        mutated_this_turn = true;
+                    } else if c.name == "bash" {
+                        let cmd = c.args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                        if !tools::is_safe_readonly_command(cmd) {
+                            mutated_this_turn = true;
+                        }
+                    }
+                    (true, s)
+                }
                 Err(s) => (false, s),
             };
             on_event(&Event::ToolResult { name: c.name.clone(), ok, content: content.clone() });
@@ -460,5 +523,162 @@ mod tests {
             events[3],
             Event::Usage { turn: 2, input: 240, output: 18, cached_input: None }
         );
+    }
+
+    fn verify_marker_cmd() -> String {
+        #[cfg(windows)]
+        {
+            r#"findstr /C:"PASS" status.txt >NUL"#.into()
+        }
+        #[cfg(not(windows))]
+        {
+            "grep -q PASS status.txt".into()
+        }
+    }
+
+    #[test]
+    fn verify_gate_repairs_failure_and_completes_verified() {
+        let d = workspace("verify-gate-repair");
+        std::fs::write(d.join("status.txt"), "FAIL\n").unwrap();
+        let ctx = tools::Ctx::new(&d, tools::Mode::WorkspaceWrite, d.join(".s"), Box::new(|_| false)).unwrap();
+        let p = Scripted {
+            replies: RefCell::new(vec![
+                ChatResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "1".into(),
+                        name: "edit".into(),
+                        args: pjson::parse(r#"{"path":"status.txt","old_text":"FAIL","new_text":"STILL_BAD"}"#).unwrap(),
+                    }],
+                    stop: Stop::ToolUse,
+                    raw: None,
+                    usage: None,
+                },
+                ChatResponse { text: "first done".into(), tool_calls: vec![], stop: Stop::End, raw: None, usage: None },
+                ChatResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "2".into(),
+                        name: "edit".into(),
+                        args: pjson::parse(r#"{"path":"status.txt","old_text":"STILL_BAD","new_text":"PASS"}"#).unwrap(),
+                    }],
+                    stop: Stop::ToolUse,
+                    raw: None,
+                    usage: None,
+                },
+                ChatResponse { text: "fixed and verified".into(), tool_calls: vec![], stop: Stop::End, raw: None, usage: None },
+            ]),
+            seen: RefCell::new(vec![]),
+        };
+        let opts = RunOptions {
+            verify: Some(verify::VerifyConfig {
+                enabled: true,
+                repair_budget: 2,
+                commands: vec![verify_marker_cmd()],
+                allow_auto: false,
+                timeout_s: 30,
+            }),
+            interactive_verify_approve: false,
+        };
+        let mut events = Vec::new();
+        let mut msgs = Vec::new();
+        let out = run_with_options(&p, &ctx, req("fix status", false), 6, &opts, &mut |e| events.push(e.clone()), &mut |m| msgs.push(m.clone())).unwrap();
+        assert_eq!(out, "fixed and verified");
+        let verify_states: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Verify { state, .. } => Some(state.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(verify_states, vec!["FAILED", "VERIFIED"]);
+        assert!(msgs.iter().any(|m| matches!(m, Message::User(t) if t.starts_with("[verification failed]"))));
+    }
+
+    #[test]
+    fn verify_gate_budget_zero_fails_and_is_never_masked() {
+        let d = workspace("verify-gate-budget0");
+        std::fs::write(d.join("status.txt"), "FAIL\n").unwrap();
+        let ctx = tools::Ctx::new(&d, tools::Mode::WorkspaceWrite, d.join(".s"), Box::new(|_| false)).unwrap();
+        let p = Scripted {
+            replies: RefCell::new(vec![
+                ChatResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "1".into(),
+                        name: "write".into(),
+                        args: pjson::parse(r#"{"path":"status.txt","content":"BAD\n"}"#).unwrap(),
+                    }],
+                    stop: Stop::ToolUse,
+                    raw: None,
+                    usage: None,
+                },
+                ChatResponse { text: "done".into(), tool_calls: vec![], stop: Stop::End, raw: None, usage: None },
+            ]),
+            seen: RefCell::new(vec![]),
+        };
+        let opts = RunOptions {
+            verify: Some(verify::VerifyConfig {
+                enabled: true,
+                repair_budget: 0,
+                commands: vec![verify_marker_cmd()],
+                allow_auto: false,
+                timeout_s: 30,
+            }),
+            interactive_verify_approve: false,
+        };
+        let mut events = Vec::new();
+        let err = run_with_options(&p, &ctx, req("write bad", false), 4, &opts, &mut |e| events.push(e.clone()), &mut |_| {}).unwrap_err();
+        assert!(err.starts_with("verification FAILED:"), "{err}");
+        assert!(events.iter().any(|e| matches!(e, Event::Verify { state, .. } if state == "FAILED")));
+        assert!(!events.iter().any(|e| matches!(e, Event::Final(_))));
+    }
+
+    #[test]
+    fn verify_gate_stays_failed_if_model_stops_without_editing_after_repair_prompt() {
+        let d = workspace("verify-gate-noedit-stop");
+        std::fs::write(d.join("status.txt"), "FAIL\n").unwrap();
+        let ctx = tools::Ctx::new(&d, tools::Mode::WorkspaceWrite, d.join(".s"), Box::new(|_| false)).unwrap();
+        let p = Scripted {
+            replies: RefCell::new(vec![
+                ChatResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "1".into(),
+                        name: "write".into(),
+                        args: pjson::parse(r#"{"path":"status.txt","content":"STILL_FAIL\n"}"#).unwrap(),
+                    }],
+                    stop: Stop::ToolUse,
+                    raw: None,
+                    usage: None,
+                },
+                ChatResponse { text: "attempt 1".into(), tool_calls: vec![], stop: Stop::End, raw: None, usage: None },
+                // Model stops again immediately without any tool calls/edits after repair prompt.
+                ChatResponse { text: "attempt 2 without edits".into(), tool_calls: vec![], stop: Stop::End, raw: None, usage: None },
+            ]),
+            seen: RefCell::new(vec![]),
+        };
+        let opts = RunOptions {
+            verify: Some(verify::VerifyConfig {
+                enabled: true,
+                repair_budget: 1,
+                commands: vec![verify_marker_cmd()],
+                allow_auto: false,
+                timeout_s: 30,
+            }),
+            interactive_verify_approve: false,
+        };
+        let mut events = Vec::new();
+        let err = run_with_options(&p, &ctx, req("fix it", false), 5, &opts, &mut |e| events.push(e.clone()), &mut |_| {}).unwrap_err();
+        assert!(err.starts_with("verification FAILED:"), "{err}");
+        let verify_states: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Verify { state, .. } => Some(state.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(verify_states, vec!["FAILED", "FAILED"]);
+        assert!(!events.iter().any(|e| matches!(e, Event::Final(_))));
     }
 }

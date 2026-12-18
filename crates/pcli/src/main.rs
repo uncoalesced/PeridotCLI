@@ -24,6 +24,7 @@ peridot doctor                 verify .prdt layout, local engine, keys, and zero
 peridot skills [list | install <owner/repo | https://github.com/...>]
 peridot workspace [list | add <dir> | remove <dir>]
 peridot exec [options] <prompt | ->
+peridot verify [--strict] [--json] [--cd DIR]
 peridot sessions
 peridot memory [--help] [init|index|recall|focus|query|trace|record|ingest|build|compact|live|status|verify|export|import]
 
@@ -37,7 +38,8 @@ peridot memory [--help] [init|index|recall|focus|query|trace|record|ingest|build
   --resume ID      continue session ID; ID@eN branches from entry eN
   --max-turns N    default 20
   --max-tokens N   default 16000
-  --json           print JSONL events instead of the final text (exec only)
+  --verify         run verification gate before completing turns (exec and tui)
+  --json           print JSONL events instead of the final text (exec/verify)
 
 Cloud keys come from NVIDIA_API_KEY (or NIM_API_KEY), ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY (or a provider's env_key).
 Home: ~/.prdt (%USERPROFILE%\\.prdt on Windows, or PERIDOT_HOME). Config: <prdt_home>/config.toml (or PERIDOT_CLI_CONFIG):
@@ -53,6 +55,7 @@ Home: ~/.prdt (%USERPROFILE%\\.prdt on Windows, or PERIDOT_HOME). Config: <prdt_
   [learning] write_approval = true (approve persona_memory and skill_manage writes)
   [sessions] enabled = true      (JSONL files in <data_dir>/sessions)
   [memory]   enabled = true      (default_budget = 1600, small_bypass_tokens = 6000)
+  [verify]   enabled = false     (repair_budget = 2, commands = \"c1;c2\", allow_auto = false, timeout_s = 120)
   [providers.NAME] kind = \"openai\"  base_url = \"https://...\"  env_key = \"MYPROXY_API_KEY\"  model = \"...\"
 Accessibility env vars: NO_COLOR=1 (or TERM=dumb), PERIDOT_NO_BLINK=1, REDUCE_MOTION=1.
 In exec, anything that needs approval is denied.";
@@ -210,6 +213,7 @@ pub(crate) struct TuiOpts {
     pub resume: Option<String>,
     pub max_turns: usize,
     pub max_tokens: i64,
+    pub verify: bool,
 }
 
 impl Default for TuiOpts {
@@ -224,6 +228,7 @@ impl Default for TuiOpts {
             resume: None,
             max_turns: 20,
             max_tokens: llm::defaults::MAX_TOKENS,
+            verify: false,
         }
     }
 }
@@ -255,6 +260,7 @@ fn parse_tui_opts(argv: &[String]) -> Result<TuiOpts, String> {
             }
             "--max-turns" => o.max_turns = val(x)?.parse().map_err(|_| "--max-turns needs a number")?,
             "--max-tokens" => o.max_tokens = val(x)?.parse().map_err(|_| "--max-tokens needs a number")?,
+            "--verify" => o.verify = true,
             s => return Err(format!("unknown option {s}")),
         }
     }
@@ -272,6 +278,7 @@ struct Args {
     resume: Option<String>,
     max_turns: usize,
     max_tokens: i64,
+    verify: bool,
     json: bool,
     prompt: String,
 }
@@ -304,6 +311,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             }
             "--max-turns" => a.max_turns = val(x)?.parse().map_err(|_| "--max-turns needs a number")?,
             "--max-tokens" => a.max_tokens = val(x)?.parse().map_err(|_| "--max-tokens needs a number")?,
+            "--verify" => a.verify = true,
             "--json" => a.json = true,
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             s => words.push(s.to_string()),
@@ -337,6 +345,11 @@ fn event_json(e: &agent::Event) -> Value {
             }
             v
         }
+        agent::Event::Verify { state, checks } => obj([
+            ("type", "verify".into()),
+            ("state", state.as_str().into()),
+            ("checks", agent::verify::checks_json(checks)),
+        ]),
         agent::Event::Final(t) => obj([("type", "final".into()), ("text", t.as_str().into())]),
     }
 }
@@ -539,11 +552,27 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
     let mut on_event = |e: &agent::Event| {
         if json {
             println!("{}", pjson::dumps(&event_json(e)));
-        } else if let agent::Event::ToolCall { name, args } = e {
-            eprintln!("[{}] {}", term_safe(name), args.chars().take(200).collect::<String>());
+        } else {
+            match e {
+                agent::Event::ToolCall { name, args } => {
+                    eprintln!("[{}] {}", term_safe(name), args.chars().take(200).collect::<String>());
+                }
+                agent::Event::Verify { state, checks } => {
+                    eprintln!("[verify] {} ({} checks)", term_safe(state), checks.len());
+                }
+                _ => {}
+            }
         }
     };
-    let result = agent::run(provider.as_ref(), &ctx, req, a.max_turns, &mut on_event, &mut save);
+    let mut verify_cfg = agent::verify::VerifyConfig::from_config(&cfg);
+    if a.verify {
+        verify_cfg.enabled = true;
+    }
+    let run_opts = agent::RunOptions {
+        verify: verify_cfg.enabled.then_some(verify_cfg),
+        interactive_verify_approve: false,
+    };
+    let result = agent::run_with_options(provider.as_ref(), &ctx, req, a.max_turns, &run_opts, &mut on_event, &mut save);
     if let Some(e) = &save_err {
         eprintln!("peridot: session not fully saved: {e}");
     }
@@ -860,6 +889,84 @@ fn workspace_cmd(argv: &[String], cwd: &Path) -> Result<(), String> {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct VerifyArgs {
+    strict: bool,
+    json: bool,
+    cd: Option<String>,
+}
+
+fn parse_verify_args(argv: &[String]) -> Result<VerifyArgs, String> {
+    let mut a = VerifyArgs::default();
+    let mut it = argv.iter();
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "--strict" => a.strict = true,
+            "--json" => a.json = true,
+            "--cd" => a.cd = Some(it.next().cloned().ok_or("--cd needs a directory")?),
+            s => return Err(format!("unknown option {s}")),
+        }
+    }
+    Ok(a)
+}
+
+fn format_verify_report_text(rep: &agent::verify::VerifyReport) -> String {
+    let mut lines = vec![format!("verify: {} ({} checks)", rep.state.as_str(), rep.checks.len())];
+    for c in &rep.checks {
+        if c.skipped {
+            let reason = c.reason.as_deref().unwrap_or("skipped");
+            lines.push(format!("  [skip] {} ({reason})", c.command));
+        } else if c.timed_out {
+            lines.push(format!("  [fail] {} (timed out, {}ms)", c.command, c.duration_ms));
+        } else if c.exit_code == Some(0) {
+            lines.push(format!("  [ok]   {} ({}ms)", c.command, c.duration_ms));
+        } else {
+            let code = c
+                .exit_code
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| c.reason.clone().unwrap_or_else(|| "error".into()));
+            lines.push(format!("  [fail] {} (exit={code}, {}ms)", c.command, c.duration_ms));
+        }
+    }
+    lines.join("\n")
+}
+
+fn verify_cmd_with_cfg(
+    argv: &[String],
+    cfg: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> Result<(i32, String, bool), (bool, String)> {
+    let a = parse_verify_args(argv).map_err(|e| (false, e))?;
+    let root = a.cd.map(PathBuf::from).unwrap_or_else(|| cwd.to_path_buf());
+    let scratch = cfg
+        .get("defaults.scratch_dir")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var("PERIDOT_CLI_SCRATCH").ok().map(PathBuf::from))
+        .unwrap_or_else(home::tmp_dir);
+    let mut ctx = tools::Ctx::new(&root, tools::Mode::WorkspaceWrite, scratch, Box::new(|_| false))
+        .map_err(|e| (a.json, e))?;
+    ctx.secret_vars.extend(custom_env_keys(cfg));
+    let vcfg = agent::verify::VerifyConfig::from_config(cfg);
+    let rep = agent::verify::run_verify(&ctx, &vcfg, false);
+    let code = rep.state.exit_code(a.strict);
+    let out = if a.json {
+        pjson::dumps(&obj([
+            ("state", rep.state.as_str().into()),
+            ("strict", a.strict.into()),
+            ("exit_code", Value::Int(code as i64)),
+            ("checks", agent::verify::checks_json(&rep.checks)),
+        ]))
+    } else {
+        format_verify_report_text(&rep)
+    };
+    Ok((code, out, a.json))
+}
+
+fn verify_cmd(argv: &[String], cwd: &Path) -> Result<(i32, String, bool), (bool, String)> {
+    let cfg = load_config();
+    verify_cmd_with_cfg(argv, &cfg, cwd)
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -901,6 +1008,30 @@ fn main() -> ExitCode {
         },
         Some("exec") => match exec(&argv[1..]) {
             Ok(()) => ExitCode::SUCCESS,
+            Err((json, msg)) => {
+                if json {
+                    println!("{}", pjson::dumps(&obj([("type", "error".into()), ("message", msg.as_str().into())])));
+                } else {
+                    eprintln!("peridot: {}", term_safe(&msg));
+                }
+                ExitCode::FAILURE
+            }
+        },
+        Some("verify") => match verify_cmd(&argv[1..], &cwd) {
+            Ok((code, out, json)) => {
+                if !out.is_empty() {
+                    if json {
+                        println!("{out}");
+                    } else {
+                        println!("{}", term_safe(&out));
+                    }
+                }
+                if code == 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(code as u8)
+                }
+            }
             Err((json, msg)) => {
                 if json {
                     println!("{}", pjson::dumps(&obj([("type", "error".into()), ("message", msg.as_str().into())])));
@@ -1066,7 +1197,59 @@ mod tests {
         assert_eq!(opts.provider.as_deref(), Some("nim"));
         assert_eq!(opts.mode.as_deref(), Some("read-only"));
         assert_eq!(opts.cd.as_deref(), Some(r"E:\Peridot CLI"));
+        assert!(!opts.verify);
+        assert!(parse_tui_opts(&v(&["--verify"])).unwrap().verify);
         assert!(parse_tui_opts(&v(&["--unknown"])).is_err());
+    }
+
+    #[test]
+    fn verify_args_and_strict_exit_codes() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let va = parse_verify_args(&v(&["--strict", "--json", "--cd", r"E:\Repo"])).unwrap();
+        assert!(va.strict && va.json);
+        assert_eq!(va.cd.as_deref(), Some(r"E:\Repo"));
+        assert!(parse_verify_args(&v(&["--cd"])).is_err());
+        assert!(parse_verify_args(&v(&["--bogus"])).is_err());
+
+        // exec --verify flag
+        assert!(parse_args(&v(&["--verify", "fix", "bug"])).unwrap().verify);
+
+        // verify_cmd_with_cfg: empty dir -> UNVERIFIED (exit 0 normally, 1 with --strict)
+        let d = tools::test_scratch_dir("pcli_verify_cmd");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let empty_cfg = BTreeMap::new();
+        let (code_norm, out_norm, _) = verify_cmd_with_cfg(&v(&[]), &empty_cfg, &d).unwrap();
+        assert_eq!(code_norm, 0);
+        assert!(out_norm.contains("UNVERIFIED"), "{out_norm}");
+        let (code_strict, out_json, is_json) = verify_cmd_with_cfg(&v(&["--strict", "--json"]), &empty_cfg, &d).unwrap();
+        assert_eq!(code_strict, 1);
+        assert!(is_json);
+        let parsed = pjson::parse(&out_json).unwrap();
+        assert_eq!(parsed.get("state").and_then(|x| x.as_str()), Some("UNVERIFIED"));
+        assert_eq!(parsed.get("exit_code").and_then(|x| x.as_int()), Some(1));
+
+        // Passing configured command -> VERIFIED -> exit 0 even with --strict
+        let mut ok_cfg = BTreeMap::new();
+        ok_cfg.insert("verify.commands".into(), "echo verify-ok".into());
+        let (code_ok, _, _) = verify_cmd_with_cfg(&v(&["--strict"]), &ok_cfg, &d).unwrap();
+        assert_eq!(code_ok, 0);
+
+        // Failing configured command -> FAILED -> exit 1 even without --strict
+        let mut fail_cfg = BTreeMap::new();
+        #[cfg(windows)]
+        fail_cfg.insert("verify.commands".into(), "exit /b 3".into());
+        #[cfg(not(windows))]
+        fail_cfg.insert("verify.commands".into(), "exit 3".into());
+        let (code_fail, out_fail, _) = verify_cmd_with_cfg(&v(&[]), &fail_cfg, &d).unwrap();
+        assert_eq!(code_fail, 1);
+        assert!(out_fail.contains("FAILED"), "{out_fail}");
+
+        // Partially verified via pyproject.toml (without pytest) + --strict -> exit 1
+        std::fs::write(d.join("pyproject.toml"), "[project]\nname=\"demo\"\n").unwrap();
+        let (code_py_strict, _, _) = verify_cmd_with_cfg(&v(&["--strict"]), &empty_cfg, &d).unwrap();
+        assert_eq!(code_py_strict, 1);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
