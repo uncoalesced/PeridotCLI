@@ -46,6 +46,7 @@ pub const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd { name: "/restore", desc: "Restore files from a checkpoint (/restore <cp-id|last> [path] [--force])" },
     SlashCmd { name: "/diff", desc: "Show file diff for a checkpoint (/diff [cp-id])" },
     SlashCmd { name: "/compact", desc: "Summarize older turns to free context" },
+    SlashCmd { name: "/context", desc: "Inspect prompt sections, budget, pruning, and compaction (/context [budget|explain <sec>])" },
     SlashCmd { name: "/fork", desc: "Branch current conversation into a new session" },
     SlashCmd { name: "/export", desc: "Export session messages as JSON" },
     SlashCmd { name: "/reload", desc: "Reload config, AGENTS.md, USER.md, and skills" },
@@ -1932,6 +1933,171 @@ fn undo_with_changes(
     (removed, restore_res)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn format_context_report(
+    mode: Option<&str>,
+    target: Option<&str>,
+    canon_root: &Path,
+    mem_cfg: &pmem::MemoryConfig,
+    is_local: bool,
+    heart: &str,
+    mind_snap: &str,
+    docs: &str,
+    profile: &str,
+    discovered_skills: &[agent::skills::SkillMeta],
+    skills_cat: &str,
+    tools_list: &[llm::ToolSpec],
+    history: &[Message],
+    usage_tracker: &UsageTracker,
+    max_tokens: i64,
+) -> String {
+    let sections = agent::system_prompt_sections(heart, mind_snap, docs, profile, skills_cat);
+    let sys_bytes: usize = sections.iter().map(|(_, s)| s.len()).sum();
+    let tools_bytes = agent::tool_schema_bytes(tools_list);
+    let history_json = export_history_json(history);
+    let history_bytes = history_json.len();
+    let dummy_req = llm::ChatRequest {
+        system: String::new(),
+        messages: history.to_vec(),
+        tools: Vec::new(),
+        max_tokens,
+        effort: None,
+        thinking: false,
+    };
+    let (pruned_req, prune_stats) = agent::prune_request_for_model_with_stats(&dummy_req);
+    let pruned_history_bytes = export_history_json(&pruned_req.messages).len();
+    let cap_notices = agent::context_cap_notices(heart, docs, profile, discovered_skills, skills_cat, is_local);
+    let split = safe_compact_split(history, 2);
+
+    let est = |bytes: usize| -> usize {
+        if bytes == 0 {
+            0
+        } else {
+            ((bytes as f64) / 3.8).ceil().max(1.0) as usize
+        }
+    };
+
+    if matches!(mode, Some("explain")) {
+        let Some(sec) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+            return "usage: /context explain <section|fact-id>".into();
+        };
+        if let Some((name, body)) = sections.iter().find(|(k, _)| k.eq_ignore_ascii_case(sec)) {
+            let mut out = format!(
+                "Section '{name}': {} bytes, est. (bytes/3.8) = ~{} tokens\n",
+                body.len(),
+                est(body.len())
+            );
+            if !cap_notices.is_empty() {
+                out.push_str(&format!("Cap notices: {}\n", cap_notices.join("; ")));
+            }
+            let preview: String = body.trim().chars().take(400).collect();
+            out.push_str(&format!("Preview:\n{preview}"));
+            return out;
+        }
+        if sec.eq_ignore_ascii_case("tools") {
+            let names: Vec<&str> = tools_list.iter().map(|t| t.name.as_str()).collect();
+            return format!(
+                "Section 'tools': {} schemas, {} bytes, est. (bytes/3.8) = ~{} tokens\nTools: {}",
+                tools_list.len(),
+                tools_bytes,
+                est(tools_bytes),
+                names.join(", ")
+            );
+        }
+        if sec.eq_ignore_ascii_case("history") {
+            return format!(
+                "Section 'history': {} messages, {} bytes raw ({} bytes after pruning), est. (bytes/3.8) = ~{} tokens\nPruneStats: total={} kept_full={} pruned={} bytes_saved={}; compact split idx={}",
+                history.len(),
+                history_bytes,
+                pruned_history_bytes,
+                est(pruned_history_bytes),
+                prune_stats.total_results,
+                prune_stats.kept_full,
+                prune_stats.pruned,
+                prune_stats.bytes_saved,
+                split
+            );
+        }
+        if mem_cfg.enabled {
+            if let Ok(trace) = pmem::trace(canon_root, sec, false) {
+                return trace;
+            }
+            if sec.eq_ignore_ascii_case("memory") || sec.eq_ignore_ascii_case("pmem") {
+                return pmem::recall(canon_root, mem_cfg, None, None, None, None, None, false)
+                    .unwrap_or_else(|e| format!("pmem recall unavailable: {e}"));
+            }
+        }
+        return format!(
+            "unknown context section '{sec}' (available: {}, tools, history, memory)",
+            sections.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ")
+        );
+    }
+
+    let mut lines = Vec::new();
+    let total_est = est(sys_bytes + tools_bytes + pruned_history_bytes);
+    lines.push(format!(
+        "Context breakdown (all per-section token counts are est. (bytes/3.8)): total={} bytes (~{} est. tokens)",
+        sys_bytes + tools_bytes + pruned_history_bytes,
+        total_est
+    ));
+    for (name, body) in &sections {
+        lines.push(format!(
+            "  {:<18} {:>6} bytes  est. (bytes/3.8) ~{} tok",
+            name,
+            body.len(),
+            est(body.len())
+        ));
+    }
+    lines.push(format!(
+        "  {:<18} {:>6} bytes  est. (bytes/3.8) ~{} tok ({} tools)",
+        "tools_schema",
+        tools_bytes,
+        est(tools_bytes),
+        tools_list.len()
+    ));
+    lines.push(format!(
+        "  {:<18} {:>6} bytes  est. (bytes/3.8) ~{} tok ({} msgs; raw {} bytes)",
+        "history_pruned",
+        pruned_history_bytes,
+        est(pruned_history_bytes),
+        history.len(),
+        history_bytes
+    ));
+    lines.push(format!(
+        "  pruning: total_results={} kept_full={} pruned={} bytes_saved={} | compact_split={}/{}",
+        prune_stats.total_results,
+        prune_stats.kept_full,
+        prune_stats.pruned,
+        prune_stats.bytes_saved,
+        split,
+        history.len()
+    ));
+    if let Some(u) = usage_tracker.last_turn {
+        let cached = u.cached_input.map(|c| format!(", cached={c}")).unwrap_or_default();
+        lines.push(format!(
+            "  exact usage (last turn): input={}, output={}{} | session totals: input={}, output={}, cached={}",
+            u.input,
+            u.output,
+            cached,
+            usage_tracker.total_input,
+            usage_tracker.total_output,
+            usage_tracker.total_cached
+        ));
+    } else {
+        lines.push("  exact usage: (none recorded yet this session)".into());
+    }
+    if !matches!(mode, Some("budget")) && !cap_notices.is_empty() {
+        lines.push(format!("  cap notices: {}", cap_notices.join("; ")));
+    } else if matches!(mode, Some("budget")) {
+        lines.push(format!(
+            "  budget: max_tokens={} | cap_notices={}",
+            max_tokens,
+            if cap_notices.is_empty() { "none".into() } else { cap_notices.join("; ") }
+        ));
+    }
+    lines.join("\n")
+}
+
 fn export_history_json(history: &[Message]) -> String {
     let arr = pjson::Value::Arr(history.iter().map(Message::to_json).collect());
     pjson::dumps(&arr)
@@ -2519,6 +2685,32 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                     } else {
                         println!("{json}");
                     }
+                }
+                "/context" => {
+                    let is_local = engine::is_local_kind(&runtime.kind);
+                    let skills_cat = agent::skills::format_catalog(&discovered_skills, is_local);
+                    let mut tool_list = agent::tool_specs(on_cfg(&cfg, "tools.extra"));
+                    if is_local {
+                        tool_list.retain(|t| t.name != "local_model");
+                    }
+                    let report = format_context_report(
+                        arg1,
+                        arg2,
+                        &canon_root,
+                        &mem_cfg,
+                        is_local,
+                        &heart,
+                        &mind_snap,
+                        &docs,
+                        &profile,
+                        &discovered_skills,
+                        &skills_cat,
+                        &tool_list,
+                        &history,
+                        &usage_tracker,
+                        opts.max_tokens,
+                    );
+                    println!("{}{}{}", p.text, term_safe(&report), p.reset);
                 }
                 "/compact" => {
                     if history.len() <= 2 {
@@ -3348,5 +3540,35 @@ mod tests {
         assert_eq!(removed, 0);
         assert_eq!(rep.unwrap().cp_id, "cp-0001");
         assert_eq!(fs::read_to_string(ws.join("note.txt")).unwrap(), "before\n");
+    }
+
+    #[test]
+    fn context_command_reports_estimated_sections_and_exact_usage() {
+        assert!(filter_commands("/con").iter().any(|c| c.name == "/context"));
+        let base = tools::test_scratch_dir("tui-context-cmd");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let mut tracker = UsageTracker::default();
+        tracker.record(512, 64, Some(128));
+        let rep = format_context_report(
+            None,
+            None,
+            &base,
+            &pmem::MemoryConfig::default(),
+            true,
+            "Heart",
+            "Mind",
+            "Docs",
+            "Profile",
+            &[],
+            "- s: d",
+            &agent::tool_specs(false),
+            &[Message::User("hi".into())],
+            &tracker,
+            4096,
+        );
+        assert!(rep.contains("est. (bytes/3.8)"), "{rep}");
+        assert!(rep.contains("tools_schema"), "{rep}");
+        assert!(rep.contains("exact usage (last turn): input=512, output=64, cached=128"), "{rep}");
     }
 }

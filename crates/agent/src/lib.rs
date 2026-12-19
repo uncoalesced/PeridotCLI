@@ -110,6 +110,39 @@ pub fn system_prompt_full(docs: &str, profile: &str, skills_catalog: &str) -> St
     system_prompt_with_heart("", "", docs, profile, skills_catalog)
 }
 
+pub fn system_prompt_sections(
+    heart: &str,
+    mind_snapshot: &str,
+    docs: &str,
+    profile: &str,
+    skills_catalog: &str,
+) -> Vec<(&'static str, String)> {
+    let mut sections = Vec::new();
+    let identity = if heart.trim().is_empty() {
+        SYSTEM.to_string()
+    } else {
+        heart.trim().to_string()
+    };
+    sections.push(("identity", identity));
+    sections.push(("learning_guidance", format!("\n\n{}", learning::LEARNING_GUIDANCE)));
+    if !mind_snapshot.is_empty() {
+        sections.push(("mind", format!("\n\n# Persistent mind (MIND.md)\n{mind_snapshot}")));
+    }
+    if !docs.is_empty() {
+        sections.push(("agents_md", format!("\n\n# Project instructions\n{docs}")));
+    }
+    if !profile.is_empty() {
+        sections.push(("user_profile", format!("\n\n# User profile\n{profile}")));
+    }
+    if !skills_catalog.is_empty() {
+        sections.push((
+            "skills_catalog",
+            format!("\n\n# Available skills\nRead a skill's SKILL.md when its description matches the task:\n{skills_catalog}"),
+        ));
+    }
+    sections
+}
+
 pub fn system_prompt_with_heart(
     heart: &str,
     mind_snapshot: &str,
@@ -117,36 +150,78 @@ pub fn system_prompt_with_heart(
     profile: &str,
     skills_catalog: &str,
 ) -> String {
-    let mut out = if heart.trim().is_empty() {
-        SYSTEM.to_string()
+    system_prompt_sections(heart, mind_snapshot, docs, profile, skills_catalog)
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+pub fn tool_schema_bytes(tools: &[ToolSpec]) -> usize {
+    let arr = pjson::Value::Arr(
+        tools
+            .iter()
+            .map(|t| {
+                pjson::obj([
+                    ("name", t.name.as_str().into()),
+                    ("description", t.description.as_str().into()),
+                    ("parameters", t.parameters.clone()),
+                ])
+            })
+            .collect(),
+    );
+    pjson::dumps(&arr).len()
+}
+
+pub fn context_cap_notices(
+    heart: &str,
+    docs: &str,
+    profile: &str,
+    skills: &[skills::SkillMeta],
+    skills_catalog: &str,
+    is_local: bool,
+) -> Vec<String> {
+    let mut notices = Vec::new();
+    if heart.ends_with("cut at 4 KB)") || heart.len() >= learning::HEART_CHAR_LIMIT {
+        notices.push("HEART.md hit 4 KB cap".into());
+    }
+    if docs.ends_with("cut at 32 KB)") || docs.len() >= MAX_DOCS {
+        notices.push("AGENTS.md hit 32 KB cap".into());
+    }
+    if profile.ends_with("cut at 4 KB)") || profile.len() >= MAX_PROFILE {
+        notices.push("USER.md hit 4 KB cap".into());
+    }
+    let want = if is_local { "local" } else { "cloud" };
+    let eligible = skills
+        .iter()
+        .filter(|s| s.targets == "both" || s.targets == want)
+        .count();
+    let shown = if skills_catalog.is_empty() {
+        0
     } else {
-        heart.trim().to_string()
+        skills_catalog.lines().count()
     };
-    out.push_str("\n\n");
-    out.push_str(learning::LEARNING_GUIDANCE);
-    if !mind_snapshot.is_empty() {
-        out.push_str("\n\n# Persistent mind (MIND.md)\n");
-        out.push_str(mind_snapshot);
+    if eligible > shown {
+        let cap = if is_local { 1500 } else { 6000 };
+        notices.push(format!(
+            "skills catalog hit {cap} char cap ({shown}/{eligible} skills included)"
+        ));
     }
-    if !docs.is_empty() {
-        out.push_str("\n\n# Project instructions\n");
-        out.push_str(docs);
-    }
-    if !profile.is_empty() {
-        out.push_str("\n\n# User profile\n");
-        out.push_str(profile);
-    }
-    if !skills_catalog.is_empty() {
-        out.push_str("\n\n# Available skills\nRead a skill's SKILL.md when its description matches the task:\n");
-        out.push_str(skills_catalog);
-    }
-    out
+    notices
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PruneStats {
+    pub total_results: usize,
+    pub kept_full: usize,
+    pub pruned: usize,
+    pub bytes_saved: usize,
 }
 
 /// Keep only recent tool outputs full-length in active model context while
-/// leaving caller/session transcripts untouched.
-fn prune_request_for_model(req: &ChatRequest) -> ChatRequest {
-    let total: usize = req
+/// leaving caller/session transcripts untouched, returning pruning stats.
+pub fn prune_request_for_model_with_stats(req: &ChatRequest) -> (ChatRequest, PruneStats) {
+    let total_results: usize = req
         .messages
         .iter()
         .map(|m| match m {
@@ -154,11 +229,21 @@ fn prune_request_for_model(req: &ChatRequest) -> ChatRequest {
             _ => 0,
         })
         .sum();
-    if total <= KEEP_RECENT_TOOL_RESULTS {
-        return req.clone();
+    if total_results <= KEEP_RECENT_TOOL_RESULTS {
+        return (
+            req.clone(),
+            PruneStats {
+                total_results,
+                kept_full: total_results,
+                pruned: 0,
+                bytes_saved: 0,
+            },
+        );
     }
-    let mut to_prune = total - KEEP_RECENT_TOOL_RESULTS;
+    let mut to_prune = total_results - KEEP_RECENT_TOOL_RESULTS;
     let mut out = req.clone();
+    let mut pruned = 0usize;
+    let mut bytes_saved = 0usize;
     for m in &mut out.messages {
         if let Message::ToolResults(rs) = m {
             for r in rs {
@@ -167,13 +252,28 @@ fn prune_request_for_model(req: &ChatRequest) -> ChatRequest {
                 }
                 to_prune -= 1;
                 if r.content.chars().count() > PRUNED_TOOL_CHARS {
+                    let old_len = r.content.len();
                     let prefix: String = r.content.chars().take(PRUNED_TOOL_CHARS).collect();
                     r.content = format!("{prefix}{PRUNED_TOOL_NOTICE}");
+                    pruned += 1;
+                    bytes_saved += old_len.saturating_sub(r.content.len());
                 }
             }
         }
     }
-    out
+    let stats = PruneStats {
+        total_results,
+        kept_full: KEEP_RECENT_TOOL_RESULTS,
+        pruned,
+        bytes_saved,
+    };
+    (out, stats)
+}
+
+/// Keep only recent tool outputs full-length in active model context while
+/// leaving caller/session transcripts untouched.
+pub fn prune_request_for_model(req: &ChatRequest) -> ChatRequest {
+    prune_request_for_model_with_stats(req).0
 }
 
 #[derive(Debug, Clone, Default)]
@@ -468,7 +568,17 @@ mod tests {
             Message::ToolResults(rs) => rs[0].content.len(),
             _ => unreachable!(),
         };
-        let pruned = prune_request_for_model(&r);
+        let (pruned, stats) = prune_request_for_model_with_stats(&r);
+        assert_eq!(
+            stats,
+            PruneStats {
+                total_results: 6,
+                kept_full: 4,
+                pruned: 2,
+                bytes_saved: stats.bytes_saved,
+            }
+        );
+        assert!(stats.bytes_saved > 0);
         for idx in 1..=2 {
             match &pruned.messages[idx] {
                 Message::ToolResults(rs) => assert!(rs[0].content.ends_with(PRUNED_TOOL_NOTICE)),
@@ -680,5 +790,42 @@ mod tests {
             .collect();
         assert_eq!(verify_states, vec!["FAILED", "FAILED"]);
         assert!(!events.iter().any(|e| matches!(e, Event::Final(_))));
+    }
+
+    #[test]
+    fn system_prompt_sections_match_full_prompt_bytes_and_fire_cap_notices() {
+        let sections = system_prompt_sections(
+            "Custom heart",
+            "mind line",
+            "project rules",
+            "user pref",
+            "- skill: desc",
+        );
+        let full = system_prompt_with_heart(
+            "Custom heart",
+            "mind line",
+            "project rules",
+            "user pref",
+            "- skill: desc",
+        );
+        let sum_bytes: usize = sections.iter().map(|(_, s)| s.len()).sum();
+        assert_eq!(sum_bytes, full.len());
+        assert_eq!(
+            sections.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec![
+                "identity",
+                "learning_guidance",
+                "mind",
+                "agents_md",
+                "user_profile",
+                "skills_catalog",
+            ]
+        );
+
+        let d = workspace("ctx-agents-cap");
+        std::fs::write(d.join("AGENTS.md"), "a".repeat(36 * 1024)).unwrap();
+        let big_docs = project_docs(&d);
+        let notices = context_cap_notices("ok", &big_docs, "", &[], "", true);
+        assert!(notices.iter().any(|n| n.contains("AGENTS.md hit 32 KB cap")), "{notices:?}");
     }
 }
