@@ -306,7 +306,6 @@ pub fn build_local_model_handler(
     workspace_root: PathBuf,
     engine_holder: std::rc::Rc<RefCell<Option<RunningEngine>>>,
 ) -> Box<dyn Fn(&str, Option<&str>) -> Result<String, String>> {
-    let local_kind = resolve_local_engine_kind(&cfg);
     let local_url = cfg
         .get("engine.base_url")
         .cloned()
