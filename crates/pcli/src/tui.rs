@@ -2147,6 +2147,7 @@ struct TurnCtx<'a> {
     scratch: &'a Path,
     opts: &'a TuiOpts,
     shared_local_engine: Rc<RefCell<Option<engine::RunningEngine>>>,
+    shared_lsp: Rc<RefCell<Option<tools::lsp::LspManager>>>,
     cfg: &'a BTreeMap<String, String>,
     mem_cfg: &'a pmem::MemoryConfig,
     discovered_skills: &'a [agent::skills::SkillMeta],
@@ -2302,6 +2303,7 @@ fn execute_agent_turn(
         !is_local,
         has_delegate,
         Some(Rc::clone(&tc.shared_local_engine)),
+        Some(Rc::clone(&tc.shared_lsp)),
         on_delegate_fallback,
     );
 
@@ -2583,6 +2585,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
     let mut scroll_guard = ScrollRegionGuard::enter(bottom_dock && setup::is_stdin_tty() && !p.reset.is_empty(), term_w, term_h, p);
 
     let shared_local_engine: Rc<RefCell<Option<engine::RunningEngine>>> = Rc::new(RefCell::new(None));
+    let shared_lsp: Rc<RefCell<Option<tools::lsp::LspManager>>> = Rc::new(RefCell::new(None));
     let mut sessions_dir = on_cfg(&cfg, "sessions.enabled").then(|| crate::data_dir(&cfg).join("sessions"));
     let mut session: Option<agent::session::Session> = None;
     let mut history: Vec<Message> = Vec::new();
@@ -3259,6 +3262,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         scratch: &scratch,
                         opts: &opts,
                         shared_local_engine: Rc::clone(&shared_local_engine),
+                        shared_lsp: Rc::clone(&shared_lsp),
                         cfg: &cfg,
                         mem_cfg: &mem_cfg,
                         discovered_skills: &discovered_skills,
@@ -3287,6 +3291,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         scratch: &scratch,
                         opts: &opts,
                         shared_local_engine: Rc::clone(&shared_local_engine),
+                        shared_lsp: Rc::clone(&shared_lsp),
                         cfg: &cfg,
                         mem_cfg: &mem_cfg,
                         discovered_skills: &discovered_skills,
@@ -3316,6 +3321,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         scratch: &scratch,
                         opts: &opts,
                         shared_local_engine: Rc::clone(&shared_local_engine),
+                        shared_lsp: Rc::clone(&shared_lsp),
                         cfg: &cfg,
                         mem_cfg: &mem_cfg,
                         discovered_skills: &discovered_skills,
@@ -3347,6 +3353,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         scratch: &scratch,
                         opts: &opts,
                         shared_local_engine: Rc::clone(&shared_local_engine),
+                        shared_lsp: Rc::clone(&shared_lsp),
                         cfg: &cfg,
                         mem_cfg: &mem_cfg,
                         discovered_skills: &discovered_skills,
@@ -3446,6 +3453,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
             scratch: &scratch,
             opts: &opts,
             shared_local_engine: Rc::clone(&shared_local_engine),
+            shared_lsp: Rc::clone(&shared_lsp),
             cfg: &cfg,
             mem_cfg: &mem_cfg,
             discovered_skills: &discovered_skills,
