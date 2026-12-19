@@ -1,0 +1,157 @@
+// Engineered by uncoalesced
+//! Pure-Rust NDJSON JSON-RPC 2.0 ACP v1 stdio server (`peridot --acp`).
+//!
+//! Handles `initialize`, `session/new`, `session/prompt`, `session/cancel`, and emits
+//! `session/update` notifications so IDEs or DeepSeek Harness (`dsh`) can drive Peridot.
+
+use pjson::{obj, Value};
+use std::io::{BufRead, Write};
+
+pub fn handle_rpc_line<F>(line: &str, mut run_prompt: F) -> Result<Option<Vec<Value>>, String>
+where
+    F: FnMut(&str, &str) -> Result<String, String>,
+{
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let msg = pjson::parse(trimmed).map_err(|e| format!("invalid JSON-RPC: {e}"))?;
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let method = msg
+        .get("method")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing JSON-RPC 'method'".to_string())?;
+    let params = msg.get("params");
+
+    match method {
+        "initialize" => Ok(Some(vec![obj([
+            ("jsonrpc", "2.0".into()),
+            ("id", id),
+            (
+                "result",
+                obj([
+                    ("protocolVersion", Value::Int(1)),
+                    (
+                        "agentInfo",
+                        obj([
+                            ("name", "peridot-cli".into()),
+                            ("version", env!("CARGO_PKG_VERSION").into()),
+                        ]),
+                    ),
+                    (
+                        "agentCapabilities",
+                        obj([("sessions", true.into()), ("promptStreaming", false.into())]),
+                    ),
+                ]),
+            ),
+        ])])),
+        "session/new" => {
+            let sid = agent::session::mint_id();
+            Ok(Some(vec![obj([
+                ("jsonrpc", "2.0".into()),
+                ("id", id),
+                ("result", obj([("sessionId", sid.into())])),
+            ])]))
+        }
+        "session/cancel" => Ok(Some(vec![obj([
+            ("jsonrpc", "2.0".into()),
+            ("id", id),
+            ("result", obj([("cancelled", true.into())])),
+        ])])),
+        "session/prompt" => {
+            let sid = params
+                .and_then(|p| p.get("sessionId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            let text = params
+                .and_then(|p| p.get("prompt"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match run_prompt(sid, text) {
+                Ok(reply) => Ok(Some(vec![
+                    obj([
+                        ("jsonrpc", "2.0".into()),
+                        ("method", "session/update".into()),
+                        (
+                            "params",
+                            obj([
+                                ("sessionId", sid.into()),
+                                ("content", reply.as_str().into()),
+                            ]),
+                        ),
+                    ]),
+                    obj([
+                        ("jsonrpc", "2.0".into()),
+                        ("id", id),
+                        ("result", obj([("stopReason", "end_turn".into())])),
+                    ]),
+                ])),
+                Err(e) => Ok(Some(vec![obj([
+                    ("jsonrpc", "2.0".into()),
+                    ("id", id),
+                    (
+                        "error",
+                        obj([("code", Value::Int(-32000)), ("message", e.into())]),
+                    ),
+                ])])),
+            }
+        }
+        "shutdown" => Ok(Some(vec![obj([
+            ("jsonrpc", "2.0".into()),
+            ("id", id),
+            ("result", Value::Null),
+        ])])),
+        other => Ok(Some(vec![obj([
+            ("jsonrpc", "2.0".into()),
+            ("id", id),
+            (
+                "error",
+                obj([
+                    ("code", Value::Int(-32601)),
+                    ("message", format!("method not found: {other}").into()),
+                ]),
+            ),
+        ])])),
+    }
+}
+
+pub fn serve_stdio<R: BufRead, W: Write, F>(reader: R, mut writer: W, mut run_prompt: F) -> Result<(), String>
+where
+    F: FnMut(&str, &str) -> Result<String, String>,
+{
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("acp read error: {e}"))?;
+        if let Some(messages) = handle_rpc_line(&line, &mut run_prompt)? {
+            for m in messages {
+                writeln!(writer, "{}", pjson::dumps(&m)).map_err(|e| format!("acp write error: {e}"))?;
+            }
+            writer.flush().map_err(|e| format!("acp flush error: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn acp_stdio_initialize_and_session_roundtrip() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":"hi"}}"#, "\n",
+        );
+        let mut out = Vec::new();
+        serve_stdio(Cursor::new(input), &mut out, |_sid, p| Ok(format!("echo:{p}"))).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<Value> = text.lines().map(|l| pjson::parse(l).unwrap()).collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].get("result").and_then(|r| r.get("protocolVersion")).and_then(|v| v.as_int()), Some(1));
+        assert!(lines[1].get("result").and_then(|r| r.get("sessionId")).and_then(|v| v.as_str()).is_some());
+        assert_eq!(lines[2].get("method").and_then(|v| v.as_str()), Some("session/update"));
+        assert_eq!(lines[2].get("params").and_then(|r| r.get("content")).and_then(|v| v.as_str()), Some("echo:hi"));
+        assert_eq!(lines[3].get("result").and_then(|r| r.get("stopReason")).and_then(|v| v.as_str()), Some("end_turn"));
+    }
+}

@@ -5,7 +5,7 @@ use crate::engine;
 use pjson::{obj, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -469,12 +469,20 @@ fn run_child_exec(
     node: &TaskNode,
     prompt: &str,
     root: &Path,
+    extra_roots: &[PathBuf],
+    ponytail: Option<&str>,
     exe: &Path,
     child_depth: &str,
 ) -> Result<(String, TaskUsage), String> {
     let mut cmd = Command::new(exe);
     cmd.args(["exec", "--json", "--mode", "read-only", "--no-delegate", "--cd"]);
     cmd.arg(root);
+    for er in extra_roots {
+        cmd.arg("--add-dir").arg(er);
+    }
+    if let Some(level) = ponytail {
+        cmd.args(["--ponytail", level]);
+    }
     if let Some(p) = &node.provider {
         cmd.args(["--provider", p]);
     }
@@ -558,6 +566,8 @@ fn run_single_task(
     node: &TaskNode,
     base_prompt: &str,
     root: &Path,
+    extra_roots: &[PathBuf],
+    ponytail: Option<&str>,
     exe: &Path,
     child_depth: &str,
 ) -> TaskOutcome {
@@ -568,7 +578,7 @@ fn run_single_task(
 
     let status = loop {
         attempts += 1;
-        match run_child_exec(node, &prompt, root, exe, child_depth) {
+        match run_child_exec(node, &prompt, root, extra_roots, ponytail, exe, child_depth) {
             Err(err) => break TaskStatus::Failed(err),
             Ok((text, usage)) => {
                 total_usage.add(usage);
@@ -603,7 +613,7 @@ fn run_single_task(
 pub fn run_graph(
     graph: &TaskGraph,
     root: &Path,
-    _cfg: &BTreeMap<String, String>,
+    cfg: &BTreeMap<String, String>,
     max_concurrency: usize,
     exe_override: Option<&Path>,
 ) -> Result<TaskGraphResult, String> {
@@ -618,6 +628,8 @@ pub fn run_graph(
         None => std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?,
     };
     let child_depth = (parent_depth + 1).to_string();
+    let extra_roots = crate::configured_extra_dirs(cfg);
+    let ponytail_owned = cfg.get("ponytail.level").cloned();
 
     let n = graph.tasks.len();
     let mut id_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
@@ -670,8 +682,10 @@ pub fn run_graph(
                 let tx_i = tx.clone();
                 let exe_ref = exe.as_path();
                 let depth_ref = child_depth.as_str();
+                let extra_ref = extra_roots.as_slice();
+                let pt_ref = ponytail_owned.as_deref();
                 s.spawn(move || {
-                    let outcome = run_single_task(node, &prompt, root, exe_ref, depth_ref);
+                    let outcome = run_single_task(node, &prompt, root, extra_ref, pt_ref, exe_ref, depth_ref);
                     let _ = tx_i.send((i, outcome));
                 });
             }
@@ -738,6 +752,96 @@ pub fn run_graph(
         succeeded,
         failed,
     })
+}
+
+/// Run a child subagent inside an isolated detached git worktree under `scratch`,
+/// returning `{final, diff, worktree_cleaned: true}` without mutating `root`.
+pub fn run_worktree_subagent(
+    root: &Path,
+    prompt: &str,
+    cfg: &BTreeMap<String, String>,
+    scratch: &Path,
+    exe_override: Option<&Path>,
+) -> Result<Value, String> {
+    if current_subagent_depth() >= 1 {
+        return Err("subagent recursion depth exceeded (max depth 1)".into());
+    }
+    let exe = match exe_override {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?,
+    };
+    let wt_id = agent::session::mint_id();
+    let wt_path = scratch.join(format!("subagent-wt-{wt_id}"));
+    let guard = crate::arena::WorktreeGuard::create(root, &wt_path)?;
+
+    let mut cmd = Command::new(&exe);
+    cmd.args(["exec", "--json", "--mode", "workspace-write", "--no-delegate", "--cd"]);
+    cmd.arg(guard.path());
+    if let Some(level) = cfg.get("ponytail.level") {
+        cmd.args(["--ponytail", level]);
+    }
+    if let Some(mt) = cfg.get("subagents.max_turns") {
+        cmd.args(["--max-turns", mt]);
+    }
+    cmd.arg("-");
+    cmd.env("PERIDOT_SUBAGENT_DEPTH", "1");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn worktree subagent: {e}"))?;
+    let out_t = spawn_pipe_drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let err_t = spawn_pipe_drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes());
+    }
+    let timeout_s = cfg
+        .get("subagents.timeout_s")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(180)
+        .max(1);
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break Some(s);
+        }
+        if start.elapsed() > Duration::from_secs(timeout_s) {
+            tools::kill_process_tree(&mut child);
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let stdout_bytes = out_t.join().unwrap_or_default();
+    let stderr_bytes = err_t.join().unwrap_or_default();
+    let Some(exit_status) = status else {
+        return Err(format!("worktree subagent timed out after {timeout_s}s"));
+    };
+    let stdout_str = String::from_utf8_lossy(&stdout_bytes);
+    let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+    let (final_text, err_msg, _usage) = parse_exec_jsonl_output(&stdout_str);
+    if !exit_status.success() {
+        return Err(err_msg
+            .or_else(|| {
+                let t = stderr_str.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            })
+            .unwrap_or_else(|| format!("worktree subagent exited with {exit_status}")));
+    }
+
+    let wt_s = tools::show(guard.path());
+    let diff_out = Command::new("git")
+        .args(["-C", &wt_s, "diff", "HEAD"])
+        .output()
+        .map_err(|e| format!("git diff failed: {e}"))?;
+    let diff = String::from_utf8_lossy(&diff_out.stdout).to_string();
+    drop(guard);
+
+    Ok(obj([
+        ("final", final_text.unwrap_or_default().into()),
+        ("diff", diff.into()),
+        ("worktree_cleaned", true.into()),
+    ]))
 }
 
 pub fn format_summary(res: &TaskGraphResult) -> String {
@@ -896,5 +1000,64 @@ mod tests {
         } else {
             std::env::remove_var("PERIDOT_SUBAGENT_DEPTH");
         }
+    }
+
+    #[test]
+    fn orchestrator_subagent_worktree_returns_diff_without_mutating_parent() {
+        let base = tools::test_scratch_dir("wt_subagent");
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let scratch = base.join("scratch");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let repo_s = tools::show(&repo);
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git").args(["-C", &repo_s]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "t"]);
+        std::fs::write(repo.join("hello.txt"), "one\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let stub = base.join("stub_worker.py");
+        std::fs::write(
+            &stub,
+            r#"import sys, json, pathlib
+args = sys.argv[1:]
+cd = args[args.index('--cd') + 1]
+p = pathlib.Path(cd) / 'hello.txt'
+p.write_text('two\n', encoding='utf-8')
+print(json.dumps({'type': 'final', 'text': 'updated'}))
+"#,
+        )
+        .unwrap();
+        let wrapper = if cfg!(windows) {
+            let w = base.join("stub_worker.cmd");
+            std::fs::write(&w, format!("@python \"{}\" %*\r\n", stub.display())).unwrap();
+            w
+        } else {
+            let w = base.join("stub_worker.sh");
+            std::fs::write(&w, format!("#!/bin/sh\npython3 \"{}\" \"$@\"\n", stub.display())).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&w).unwrap().permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(&w, perms);
+            }
+            w
+        };
+
+        let val = run_worktree_subagent(&repo, "change hello", &BTreeMap::new(), &scratch, Some(&wrapper)).unwrap();
+        assert_eq!(val.get("final").and_then(|v| v.as_str()), Some("updated"));
+        assert!(val.get("diff").and_then(|v| v.as_str()).unwrap_or("").contains("-one"));
+        assert!(val.get("diff").and_then(|v| v.as_str()).unwrap_or("").contains("+two"));
+        assert_eq!(std::fs::read_to_string(repo.join("hello.txt")).unwrap(), "one\n", "parent repo must remain untouched");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
