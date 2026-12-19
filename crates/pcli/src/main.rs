@@ -14,6 +14,7 @@ mod setup;
 mod term_unix;
 mod theme;
 mod tui;
+mod wire;
 
 use pjson::{obj, Value};
 use pmem::format::term_safe;
@@ -413,6 +414,11 @@ pub(crate) fn build_tool_specs(
             )
         });
     }
+    if !tools::wire::wire_enabled(cfg) {
+        list.retain(|t| {
+            !matches!(t.name.as_str(), "wire_search" | "wire_read" | "wire_cite" | "wire_run" | "wire_feed")
+        });
+    }
     list.retain(|t| t.name != "discover_tools");
     list
 }
@@ -579,6 +585,74 @@ pub(crate) fn wire_ctx_handlers(
                 ])))
             }
             _ => Err(format!("unknown media tool '{tool_name}'")),
+        }));
+    }
+    if tools::wire::wire_enabled(cfg) {
+        let allow_priv = cfg
+            .get("wire.allow_private")
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let default_max_tok = hardware::load_cached_hardware()
+            .map(|h| match h.tier {
+                hardware::HardwareTier::Edge => 800,
+                hardware::HardwareTier::Consumer => 1600,
+                _ => 3000,
+            })
+            .unwrap_or(1600);
+        ctx.wire_handler = Some(Box::new(move |tool_name, args| match tool_name {
+            "wire_search" => {
+                let q = args.get("query").and_then(|v| v.as_str()).ok_or("missing 'query'")?;
+                let limit = args.get("limit").and_then(|v| v.as_int()).unwrap_or(6).clamp(1, 20) as usize;
+                let hits = tools::wire::wire_search(q, limit, allow_priv)?;
+                let arr: Vec<Value> = hits
+                    .into_iter()
+                    .map(|h| {
+                        obj([
+                            ("url", h.url.into()),
+                            ("title", h.title.into()),
+                            ("source", h.source.into()),
+                            ("snippet", h.snippet.into()),
+                            ("score", Value::Float(h.score)),
+                        ])
+                    })
+                    .collect();
+                Ok(pjson::dumps(&Value::Arr(arr)))
+            }
+            "wire_read" => {
+                let u = args.get("url").and_then(|v| v.as_str()).ok_or("missing 'url'")?;
+                let q = args.get("query").and_then(|v| v.as_str());
+                let max_tok = args.get("max_tokens").and_then(|v| v.as_int()).unwrap_or(default_max_tok as i64).clamp(200, 8000) as usize;
+                tools::wire::wire_read_url(u, q, max_tok, allow_priv)
+            }
+            "wire_cite" => {
+                let t = args.get("text").and_then(|v| v.as_str()).ok_or("missing 'text'")?;
+                Ok(pjson::dumps(&tools::wire::wire_cite_text(t, allow_priv)))
+            }
+            "wire_feed" => {
+                let p = args.get("platform").and_then(|v| v.as_str()).ok_or("missing 'platform'")?;
+                let t = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                let limit = args.get("limit").and_then(|v| v.as_int()).unwrap_or(8).clamp(1, 30) as usize;
+                let hits = tools::wire::wire_feed(p, t, limit, allow_priv)?;
+                let arr: Vec<Value> = hits
+                    .into_iter()
+                    .map(|h| {
+                        obj([
+                            ("url", h.url.into()),
+                            ("title", h.title.into()),
+                            ("source", h.source.into()),
+                            ("snippet", h.snippet.into()),
+                            ("score", Value::Float(h.score)),
+                        ])
+                    })
+                    .collect();
+                Ok(pjson::dumps(&Value::Arr(arr)))
+            }
+            "wire_run" => {
+                let steps = args.get("steps").and_then(|v| v.as_arr()).ok_or("missing 'steps' array")?;
+                let res = tools::wire::wire_run_steps(steps, default_max_tok, allow_priv)?;
+                Ok(pjson::dumps(&res))
+            }
+            _ => Err(format!("unknown wire tool '{tool_name}'")),
         }));
     }
     let on = |k: &str| cfg.get(k).map(|v| v != "false").unwrap_or(true);
@@ -1773,6 +1847,16 @@ fn main() -> ExitCode {
             }
         },
         Some("models") => match hub::models_cmd(&argv[1..]) {
+            Ok(out) => {
+                println!("{}", term_safe(&out));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        Some("wire") => match wire::wire_cmd(&argv[1..], &cwd) {
             Ok(out) => {
                 println!("{}", term_safe(&out));
                 ExitCode::SUCCESS
