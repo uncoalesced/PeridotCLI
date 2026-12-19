@@ -393,8 +393,17 @@ pub(crate) fn build_tool_specs(
     if !has_delegate {
         list.retain(|t| t.name != "delegate");
     }
-    if !diffusion_allowed(cfg) {
-        list.retain(|t| t.name != "media_generate_image" && t.name != "media_generate_video");
+    if !tools::media::diffusion_enabled(cfg) {
+        list.retain(|t| {
+            !matches!(
+                t.name.as_str(),
+                "media_generate_image"
+                    | "media_edit_image"
+                    | "media_generate_video"
+                    | "media_job_status"
+                    | "media_list_models"
+            )
+        });
     }
     list.retain(|t| t.name != "discover_tools");
     list
@@ -436,11 +445,6 @@ pub(crate) fn init_mcp_manager(
     }
     let mgr = tools::mcp::McpManager::from_configs(configs, root, secret_vars)?;
     Ok(Some(std::rc::Rc::new(mgr)))
-}
-
-pub(crate) fn diffusion_allowed(cfg: &BTreeMap<String, String>) -> bool {
-    let on = |k: &str| cfg.get(k).map(|v| v.trim().eq_ignore_ascii_case("true")).unwrap_or(false);
-    on("media.enabled") && on("media.allow_diffusion")
 }
 
 pub(crate) fn collect_workspace_exts(root: &Path) -> Vec<String> {
@@ -514,7 +518,7 @@ pub(crate) fn wire_ctx_handlers(
     on_delegate_fallback: Option<Box<dyn Fn(&str, &str, &str)>>,
     mcp_manager: Option<std::rc::Rc<tools::mcp::McpManager>>,
 ) {
-    if diffusion_allowed(cfg) {
+    if tools::media::diffusion_enabled(cfg) {
         let client = std::rc::Rc::new(tools::media::SdCppClient::from_config(cfg));
         let root_m = ctx.root.clone();
         ctx.media_handler = Some(Box::new(move |tool_name, args| match tool_name {
@@ -526,12 +530,45 @@ pub(crate) fn wire_ctx_handlers(
                 if !out_p.starts_with(&root_m) {
                     return Err("out_path escapes workspace root".into());
                 }
-                let val = client.generate_image(prompt, size, &out_p)?;
+                if args.get("async").map(|b| b.truthy()).unwrap_or(false) {
+                    let val = client.img_gen(args)?;
+                    Ok(pjson::dumps(&val))
+                } else {
+                    let val = client.generate_image(prompt, size, &out_p)?;
+                    Ok(pjson::dumps(&val))
+                }
+            }
+            "media_edit_image" => {
+                let out_s = args.get("out_path").and_then(|v| v.as_str()).ok_or("missing 'out_path'")?;
+                let out_p = tools::resolve_normalized(&root_m.join(out_s))?;
+                if !out_p.starts_with(&root_m) {
+                    return Err("out_path escapes workspace root".into());
+                }
+                let val = client.edit_image(args, Some(&out_p))?;
                 Ok(pjson::dumps(&val))
             }
             "media_generate_video" => {
                 let val = client.submit_video_job(args)?;
                 Ok(pjson::dumps(&val))
+            }
+            "media_job_status" => {
+                let job_id = args.get("job_id").and_then(|v| v.as_str()).ok_or("missing 'job_id'")?;
+                let val = if args.get("cancel").map(|b| b.truthy()).unwrap_or(false) {
+                    client.cancel_job(job_id)?
+                } else {
+                    client.get_job(job_id)?
+                };
+                Ok(pjson::dumps(&val))
+            }
+            "media_list_models" => {
+                let recipes = client.list_recipes().unwrap_or(Value::Null);
+                let files = client.list_model_files().unwrap_or(Value::Null);
+                let status = client.models_status().unwrap_or(Value::Null);
+                Ok(pjson::dumps(&obj([
+                    ("status", status),
+                    ("recipes", recipes),
+                    ("files", files),
+                ])))
             }
             _ => Err(format!("unknown media tool '{tool_name}'")),
         }));
@@ -879,7 +916,7 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
             user_prompt: &a.prompt,
             workspace_exts: &ws_exts,
             tool_names: &tool_names,
-            allow_diffusion: diffusion_allowed(&cfg),
+            allow_diffusion: tools::media::diffusion_enabled(&cfg),
         },
         &heart,
         &mind_snap,

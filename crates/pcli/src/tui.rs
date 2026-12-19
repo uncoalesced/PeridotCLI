@@ -2398,7 +2398,7 @@ fn execute_agent_turn(
             user_prompt: prompt_text,
             workspace_exts: &ws_exts,
             tool_names: &tool_names,
-            allow_diffusion: crate::diffusion_allowed(tc.cfg),
+            allow_diffusion: tools::media::diffusion_enabled(tc.cfg),
         },
         tc.heart,
         tc.mind_snap,

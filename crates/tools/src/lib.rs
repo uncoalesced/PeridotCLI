@@ -230,7 +230,16 @@ pub fn decide_combined(
     bash_cmd: Option<&str>,
 ) -> Decision {
     use Decision::*;
-    if tool.starts_with("mcp__") || matches!(tool, "media_generate_image" | "media_generate_video") {
+    if tool.starts_with("mcp__")
+        || matches!(
+            tool,
+            "media_generate_image"
+                | "media_edit_image"
+                | "media_generate_video"
+                | "media_job_status"
+                | "media_list_models"
+        )
+    {
         return if perm == PermissionMode::Plan {
             Deny
         } else {
@@ -843,14 +852,32 @@ pub fn specs() -> Vec<(&'static str, &'static str, Value)> {
                 ("prompt", "string", "Self-contained task brief for the child agent"),
                 ("mode", "string", "read-only | worktree (default read-only)"),
             ], &["prompt"])),
-        ("media_generate_image", "Opt-in local sd-server image generation (requires [media] enabled and allow_diffusion).",
+        ("media_generate_image", "Local sd-server image generation (default ON; turn off via [media] allow_diffusion = false).",
             schema(&[
                 ("prompt", "string", "Image prompt"),
                 ("size", "string", "Image dimensions e.g. 512x512"),
                 ("out_path", "string", "Output file path inside workspace"),
+                ("async", "boolean", "Use native async /sdcpp/v1/img_gen endpoint"),
             ], &["prompt", "out_path"])),
-        ("media_generate_video", "Opt-in local sd-server async video job submission (requires [media] enabled and allow_diffusion).",
-            schema(&[("prompt", "string", "Video generation prompt")], &["prompt"])),
+        ("media_edit_image", "Edit an image via sd-server (/v1/images/edits).",
+            schema(&[
+                ("prompt", "string", "Edit instruction"),
+                ("image", "string", "Source image path or base64 data URI"),
+                ("out_path", "string", "Output file path inside workspace"),
+            ], &["prompt", "out_path"])),
+        ("media_generate_video", "Local sd-server async video generation (Wan2.1/2.2, MiniMax-H3, LTX-2.3/2.5, HunyuanVideo 1.5, LingBot-Video).",
+            schema(&[
+                ("prompt", "string", "Video generation prompt"),
+                ("video_frames", "integer", "Number of frames (default 33)"),
+                ("fps", "integer", "Frames per second (default 16)"),
+            ], &["prompt"])),
+        ("media_job_status", "Poll or cancel an async sd-server image/video job.",
+            schema(&[
+                ("job_id", "string", "Job identifier from img_gen or vid_gen"),
+                ("cancel", "boolean", "Request job cancellation"),
+            ], &["job_id"])),
+        ("media_list_models", "List sd-server recipes, model files, and capabilities.",
+            schema(&[], &[])),
     ]
 }
 
@@ -1161,7 +1188,11 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                 None => Err("subagent handler is not active in this mode".into()),
             }
         }
-        "media_generate_image" | "media_generate_video" => {
+        "media_generate_image"
+        | "media_edit_image"
+        | "media_generate_video"
+        | "media_job_status"
+        | "media_list_models" => {
             ctx.check(name, &ctx.root, &format!("{name} (opt-in diffusion)"))?;
             match &ctx.media_handler {
                 Some(h) => h(name, args),
