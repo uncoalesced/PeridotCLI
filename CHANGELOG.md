@@ -1,11 +1,24 @@
 # Changelog
 
+## [Unreleased]
+
+- **Per-turn token usage & context accounting:** Parsed `input_tokens`, `output_tokens`, `cache_read_tokens`, and `cache_write_tokens` across Anthropic, OpenAI/NIM, and Gemini adapters, emitted `Event::Usage` JSONL records, added TUI session usage tracking, and added `/context [budget|explain <section>]` with exact section byte attribution, `PruneStats`, and context cap notices.
+- **Reversible file checkpoints:** Shared SHA-256 helper (`tools::sha256`) and added `<data_dir>/checkpoints/<id>/` snapshots on `write`/`edit` (skipping `is_secret_file` blobs), conflict-safe restoration, independent `checkpoint_id` tracking, and `/checkpoints`, `/restore <id>`, `/diff [id]`, and `/undo --changes`.
+- **Deterministic verification gate:** Extracted `tools::BashOutput` / `bash_exec` and added `agent::verify` with opt-in `[verify] enabled = false` default, repair-loop gating inside `run_with_options`, `peridot verify [--strict] [--json] [--cd DIR]`, `--verify` on `exec`/`tui`, and `Event::Verify`.
+- **Capability registry, model router & delegation:** Extended `ModelInfo`, added `[capabilities.<pattern>]` overrides, added `llm::router` transient-error fallback with cross-provider raw block stripping, generalized `local_model` to `delegate`, added `Event::Fallback`, and wired `[models.roles] summarizer` into `/compact`.
+- **Read-only subagents & DAG runner:** Added process-based `exec --json --mode read-only --no-delegate` (`PERIDOT_SUBAGENT_DEPTH` cap 1), `TaskGraph` Kahn cycle checks, bounded concurrency (`std::thread::scope`), process-tree timeout cleanup, and `peridot run`.
+- **Opt-in redacted flight recorder:** Added `<data_dir>/traces/<run-id>.trace.jsonl` (`[trace] enabled = false` default), decision/exit-code/hash capture, secret-shape and `ctx.secret_vars` redaction on write and export, and `peridot trace`.
+- **Isolated model arena:** Added `peridot arena` (`--allow-dirty`, `--apply`) running candidates in RAII-guarded detached `git worktree` sandboxes, ranking across all runs, and writing winning `.diff` patches without mutating the repo by default.
+- **`pmem` provenance & diagnostics:** Added `Fact.certainty` (`observed`, `inferred`, `user_stated`), `verified_commit`, append-only `history.jsonl`, expanded `trace` output, and `peridot memory why|history|conflicts|audit`.
+- **Optional read-only LSP adapter:** Added stdio `Content-Length` framed LSP client (`lsp_definition`, `lsp_references`, `lsp_diagnostics`) with 16 MB frame cap, Windows `file:///` URI normalization, `ctx.secret_vars` scrubbing, and automatic tool omission when binaries are absent.
+- **Stdio MCP client & opt-in plugins:** Added newline-delimited JSON-RPC 2.0 MCP client (`[mcp.<NAME>]` -> `mcp__<server>__<tool>`), enforced `Ask` policy gating before `Auto + Full` short-circuit (`Plan` denies unless `read_only = true`), added `<plugins_dir>/<name>/plugin.json` manifest loading disabled by default (`[plugins.<name>] enabled = true`), and froze v0.1 surface identifiers and `exec --json` event names.
+
 ## v0.1.0 (2026-12-11)
 
-- **Zero-dependency Rust workspace:** 7 offline crates (`pjson`, `llm`, `tools`, `agent`, `pmem`, `pmem-mcp`, `pcli`) with zero `crates.io` dependencies and hardcoded zero telemetry.
+- **Zero-dependency Rust workspace:** 7 offline crates (`peridot-pjson`, `peridot-llm`, `peridot-tools`, `peridot-agent-core`, `peridot-pmem`, `peridot-pmem-mcp`, `peridot-cli`) with zero `crates.io` dependencies and hardcoded zero telemetry.
 - **Cross-platform terminal UI:** `peridot` / `prdt` REPL on Windows (`Win32`), Linux (glibc/musl `termios`), macOS (`termios` + `Option` word navigation), and Android Termux (`$PREFIX/bin` + `termux-clipboard`), featuring a 15x7 faceted hexagonal Peridot crystal (1,750 ms core blink), live `/` command popup, full `Ctrl+` line editor, and 5 persistent themes (`peridot`, `uncoalesced`, `obsidian`, `amber`, `phosphor`).
 - **Accessibility controls:** `NO_COLOR`, `TERM=dumb`, `PERIDOT_NO_BLINK`, `REDUCE_MOTION`, `[ui] reduced_motion`, and piped non-TTY fallbacks.
 - **Onboarding (`peridot setup`) & installers:** Guided wizard with 12-role `USER.md` profile setup, masked key entry, GitHub skill installer, Windows `install.ps1`, universal POSIX `install.sh`, and `scripts/termux-demo.sh`.
 - **100% on-device learning:** `HEART.md` behavior spec, `MIND.md` (`2,200` chars) and `USER.md` (`1,400` chars) with confidence-scored instincts, secret-shape blocking, near-duplicate rejection, and auto-compaction, plus `skill_manage`, `.usage.json` stale/archive lifecycle, offline `session_search`, `/learn`, `/reflect`, and `/evolve` (gated by `[learning] write_approval = true`).
-- **Multi-folder workspaces & 10 built-in skills:** Attach up to `32` roots via `--add-dir`, `peridot workspace`, or `/workspace`, with deduplicated `AGENTS.md` loading and 10 `SKILL.md` modules.
+- **Multi-folder workspaces & 24 built-in skills:** Attach up to `32` roots via `--add-dir`, `peridot workspace`, or `/workspace`, with deduplicated `AGENTS.md` loading and 24 `SKILL.md` modules.
 - **Project memory (`pmem`) & MCP (`pmem-mcp`):** Structural + git co-change indexing, BM25 + PageRank RRF recall, verified `.pmd` modules, path-traversal/secret-pointer guards, and stdio JSON-RPC server.

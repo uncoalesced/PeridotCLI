@@ -39,4 +39,4 @@ When modifying `crates/pcli`:
 
 ## Reporting Accessibility Barriers
 
-If any terminal behavior blocks assistive technology, low-vision readability, or keyboard navigation, please open an issue labeled `accessibility` on GitHub or email `uncoalesced@gmail.com` with your OS, terminal emulator, and assistive software version.
+If any terminal behavior blocks assistive technology, low-vision readability, or keyboard navigation, please open an issue labeled `accessibility` on GitHub or email `mail@uncoalesced.com` with your OS, terminal emulator, and assistive software version.

@@ -160,6 +160,7 @@ pub fn platform_shortcut_hint() -> &'static str {
 // Zero-dependency pure-std PNG encoder (stored DEFLATE blocks)
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {
@@ -172,6 +173,7 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn adler32(data: &[u8]) -> u32 {
     let mut a: u32 = 1;
     let mut b: u32 = 0;
@@ -182,6 +184,7 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(kind);
@@ -193,6 +196,7 @@ fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 }
 
 /// Encode raw RGBA8 pixels (`width * height * 4` bytes) into a valid PNG using stored DEFLATE blocks.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let row_bytes = (width as usize)
         .checked_mul(4)
