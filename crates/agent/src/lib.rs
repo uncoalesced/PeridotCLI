@@ -447,6 +447,22 @@ pub fn run_with_options(
                             Some("completed"),
                         );
                     }
+                    if !ctx.hooks.is_empty() {
+                        let stop_notes = tools::hooks::run_stop_hooks(
+                            &ctx.hooks,
+                            &text,
+                            &ctx.root,
+                            &ctx.scratch,
+                            &ctx.secret_vars,
+                        );
+                        if !stop_notes.is_empty() {
+                            on_event(&Event::ToolResult {
+                                name: "stop_hook".into(),
+                                ok: true,
+                                content: stop_notes.join("\n"),
+                            });
+                        }
+                    }
                     on_event(&Event::Final(text.clone()));
                     return Ok(text);
                 }
@@ -490,7 +506,7 @@ pub fn run_with_options(
             // Only tools the model was offered may run (config can switch some off).
             let offered = req.tools.iter().any(|t| t.name == c.name);
             let r = if offered {
-                tools::run(ctx, &c.name, &c.args)
+                tools::hooks::run_tool_with_hooks(ctx, &ctx.hooks, &c.name, &c.args)
             } else {
                 Err(format!("unknown tool '{}'", c.name))
             };

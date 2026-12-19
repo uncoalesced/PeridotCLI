@@ -339,8 +339,84 @@ pub struct Ctx {
     pub discover_tools_handler: Option<Box<dyn Fn(&str) -> Result<String, String>>>,
     /// Optional handler for opt-in `media_generate_image` / `media_generate_video` tools.
     pub media_handler: Option<Box<dyn Fn(&str, &Value) -> Result<String, String>>>,
+    /// Configured lifecycle hooks (`PreToolUse`, `PostToolUse`, `Stop`).
+    pub hooks: Vec<hooks::HookSpec>,
     /// Exit code of the latest `bash` tool execution (cleared at the start of `tools::run`).
     pub last_bash_exit_code: RefCell<Option<i32>>,
+}
+
+/// Reject any existing ancestor/target symlink or Windows reparse point that resolves outside `roots`.
+pub fn reject_reparse_escape(roots: &[PathBuf], target: &Path) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for comp in target.components() {
+        cur.push(comp);
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse = meta.file_type().is_symlink();
+        if is_reparse {
+            let canon = fs::canonicalize(&cur)
+                .map_err(|_| format!("{}: reparse/link target missing; refusing", show(&cur)))?;
+            if !roots.iter().any(|r| canon.starts_with(r)) {
+                return Err(format!(
+                    "{}: symlink/junction escapes workspace roots (-> {})",
+                    show(&cur),
+                    show(&canon)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fallback unique matcher when exact `old_text` has 0 hits: matches line-by-line ignoring trailing whitespace.
+/// Returns `Ok(Some((byte_start, byte_end)))` strictly when exactly 1 match exists.
+fn find_unique_trimmed_match(text: &str, old: &str) -> Result<Option<(usize, usize)>, String> {
+    let old_lines: Vec<&str> = old.lines().collect();
+    if old_lines.is_empty() {
+        return Ok(None);
+    }
+    let mut line_spans: Vec<(usize, usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let content = chunk.trim_end_matches(['\r', '\n']);
+        line_spans.push((offset, offset + chunk.len(), content));
+        offset += chunk.len();
+    }
+    if offset < text.len() {
+        let content = text[offset..].trim_end_matches(['\r', '\n']);
+        line_spans.push((offset, text.len(), content));
+    }
+    if old_lines.len() > line_spans.len() {
+        return Ok(None);
+    }
+    let mut hits = Vec::new();
+    let max_i = line_spans.len() - old_lines.len();
+    for i in 0..=max_i {
+        let matched = old_lines
+            .iter()
+            .enumerate()
+            .all(|(j, want)| line_spans[i + j].2.trim_end() == want.trim_end());
+        if matched {
+            let start = line_spans[i].0;
+            let mut end = line_spans[i + old_lines.len() - 1].1;
+            if !old.ends_with('\n') {
+                end = line_spans[i + old_lines.len() - 1].0 + line_spans[i + old_lines.len() - 1].2.len();
+            }
+            hits.push((start, end));
+            if hits.len() > 1 {
+                return Err("old_text matches multiple locations ignoring trailing whitespace; add context".into());
+            }
+        }
+    }
+    Ok(hits.into_iter().next())
 }
 
     /// File names that usually hold keys or passwords. Templates like `.env.example` are not secret.
@@ -441,6 +517,7 @@ impl Ctx {
             subagent_handler: None,
             discover_tools_handler: None,
             media_handler: None,
+            hooks: Vec::new(),
             last_bash_exit_code: RefCell::new(None),
         })
     }
@@ -929,6 +1006,7 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
         }
         "write" => {
             let p = ctx.resolve(arg(args, "path")?)?;
+            reject_reparse_escape(&ctx.roots, &p)?;
             let content = arg(args, "content")?;
             ctx.check("write", &p, &format!("write {}", show(&p)))?;
             let pre = match &ctx.checkpoint {
@@ -944,6 +1022,7 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
         }
         "edit" => {
             let p = ctx.resolve(arg(args, "path")?)?;
+            reject_reparse_escape(&ctx.roots, &p)?;
             let (old, new) = (arg(args, "old_text")?, arg(args, "new_text")?);
             ctx.check("edit", &p, &format!("edit {}", show(&p)))?;
             if old.is_empty() {
@@ -963,7 +1042,24 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                     }
                     Ok(format!("edited {}", show(&p)))
                 }
-                0 => Err(format!("old_text not found in {}", show(&p))),
+                0 => match find_unique_trimmed_match(&text, old)? {
+                    Some((start, end)) => {
+                        let pre = match &ctx.checkpoint {
+                            Some(cp) => Some(cp.capture_pre(&p, ctx.protect_secrets)?),
+                            None => None,
+                        };
+                        let mut updated = String::with_capacity(text.len() + new.len());
+                        updated.push_str(&text[..start]);
+                        updated.push_str(new);
+                        updated.push_str(&text[end..]);
+                        write_atomic(&p, updated.as_bytes())?;
+                        if let (Some(cp), Some(pre)) = (&ctx.checkpoint, pre) {
+                            cp.record_post(pre, "edit", updated.as_bytes())?;
+                        }
+                        Ok(format!("edited {} (trailing-whitespace match)", show(&p)))
+                    }
+                    None => Err(format!("old_text not found in {}", show(&p))),
+                },
                 n => Err(format!("old_text occurs {n} times in {}; add context to make it unique", show(&p))),
             }
         }
@@ -1887,6 +1983,61 @@ mod tests {
         let err = run(&c, "read", &obj([("path", "both.txt".into())])).unwrap_err();
         assert!(err.contains("ambiguous"), "unexpected err: {err}");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn edit_trailing_whitespace_unique_fallback_works_and_rejects_ambiguous() {
+        let base = test_scratch_dir("edit_ws_fallback");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let f = base.join("sample.rs");
+        fs::write(&f, "fn main() {   \n    let x = 1;  \n}\n").unwrap();
+
+        let c = Ctx::new(&base, Mode::WorkspaceWrite, base.join("scratch"), Box::new(|_| false)).unwrap();
+        let res = run(
+            &c,
+            "edit",
+            &obj([
+                ("path", "sample.rs".into()),
+                ("old_text", "fn main() {\n    let x = 1;".into()),
+                ("new_text", "fn main() {\n    let x = 2;".into()),
+            ]),
+        )
+        .unwrap();
+        assert!(res.contains("trailing-whitespace match"), "got: {res}");
+        assert!(fs::read_to_string(&f).unwrap().contains("let x = 2;"));
+
+        let f2 = base.join("dup.txt");
+        fs::write(&f2, "alpha  \nalpha\n").unwrap();
+        let err = run(
+            &c,
+            "edit",
+            &obj([
+                ("path", "dup.txt".into()),
+                ("old_text", "alpha".into()),
+                ("new_text", "beta".into()),
+            ]),
+        );
+        // Two literal substring matches ("alpha" in "alpha  " and "alpha") -> rejected by exact match count == 2
+        assert!(err.is_err());
+        let err_msg = err.unwrap_err();
+        assert!(err_msg.contains("occurs 2 times"), "got: {err_msg}");
+        fs::write(&f2, "gamma  \ngamma   \n").unwrap();
+        let err2 = run(
+            &c,
+            "edit",
+            &obj([
+                ("path", "dup.txt".into()),
+                ("old_text", "gamma ".into()),
+                ("new_text", "delta".into()),
+            ]),
+        )
+        .unwrap_err();
+        assert!(err2.contains("multiple locations") || err2.contains("occurs 2 times"), "got: {err2}");
+
+        // Reparse escape check permits normal paths inside root
+        reject_reparse_escape(&c.roots, &f).unwrap();
         let _ = fs::remove_dir_all(&base);
     }
 }

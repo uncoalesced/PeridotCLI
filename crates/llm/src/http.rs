@@ -189,6 +189,45 @@ fn cfg_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Pre-flight secret/canary scrubber for outbound cloud request bodies.
+/// Redacts any configured secret value (len >= 6) or canary token before transmission.
+pub fn scrub_outbound_body(body: &str, secrets: &[&str]) -> (String, usize) {
+    let mut out = body.to_string();
+    let mut hits = 0usize;
+    for s in secrets {
+        let trimmed = s.trim();
+        if trimmed.len() >= 6 && out.contains(trimmed) {
+            hits += out.matches(trimmed).count();
+            out = out.replace(trimmed, "[REDACTED]");
+        }
+    }
+    (out, hits)
+}
+
+/// Optional configured outbound secret/canary values (`PERIDOT_OUTBOUND_CANARIES` `;`-separated plus active env vars).
+fn collect_outbound_secrets(explicit_secret: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(s) = explicit_secret {
+        if s.len() >= 6 {
+            out.push(s.to_string());
+        }
+    }
+    if let Ok(raw) = std::env::var("PERIDOT_OUTBOUND_CANARIES") {
+        for c in raw.split(';').map(str::trim).filter(|c| c.len() >= 6) {
+            out.push(c.to_string());
+        }
+    }
+    for var in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "NVIDIA_API_KEY", "NIM_API_KEY", "HF_TOKEN"] {
+        if let Ok(val) = std::env::var(var) {
+            let t = val.trim();
+            if t.len() >= 8 {
+                out.push(t.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Shared curl executor for GET and POST requests via `--config -` on stdin.
 fn exec_curl(
     url: &str,
@@ -201,6 +240,15 @@ fn exec_curl(
     check_cloud_url(url)?;
     // Header names/values and the body go into a line-based config: no control characters allowed,
     // or a crafted value could add config lines. The JSON writer emits pure ASCII with escapes.
+    let scrubbed_body = if let Some(b) = body {
+        let secrets_owned = collect_outbound_secrets(secret);
+        let refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+        let (clean_body, _hits) = scrub_outbound_body(b, &refs);
+        Some(clean_body)
+    } else {
+        None
+    };
+    let body = scrubbed_body.as_deref();
     let clean = |s: &str| s.chars().all(|c| (' '..='~').contains(&c));
     if !clean(url)
         || !headers.iter().all(|(k, v)| clean(k) && clean(v))
@@ -308,5 +356,15 @@ mod tests {
     fn curl_rejects_header_injection() {
         let r = post_curl("https://example.com", &[("x-api-key", "abc\nurl = \"http://evil\"")], "{}", Some("abc"));
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn outbound_canary_scrubber_redacts_secrets_and_canaries() {
+        let body = r#"{"msg":"leak sk-ant-api03-SUPERSECRET123 and CANARY_TOKEN_XYZ999"}"#;
+        let (clean, hits) = scrub_outbound_body(body, &["sk-ant-api03-SUPERSECRET123", "CANARY_TOKEN_XYZ999", "tiny"]);
+        assert_eq!(hits, 2);
+        assert!(!clean.contains("SUPERSECRET123"));
+        assert!(!clean.contains("CANARY_TOKEN_XYZ999"));
+        assert!(clean.contains("[REDACTED]"));
     }
 }

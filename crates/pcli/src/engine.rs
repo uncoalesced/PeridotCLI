@@ -66,13 +66,6 @@ pub fn resolve_llama_bin(cfg: &BTreeMap<String, String>) -> Option<PathBuf> {
     if home_bin.is_file() {
         return Some(home_bin);
     }
-    #[cfg(windows)]
-    {
-        let fallback = Path::new(r"E:\Peridot\tools\llama-server\llama-server.exe");
-        if fallback.is_file() {
-            return Some(fallback.to_path_buf());
-        }
-    }
     #[cfg(not(windows))]
     {
         if let Ok(prefix) = std::env::var("PREFIX") {
@@ -122,16 +115,10 @@ pub fn resolve_model_path(cfg: &BTreeMap<String, String>, workspace_root: &Path)
             return Some(p);
         }
     }
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut search_roots = vec![
+    let search_roots = vec![
         workspace_root.join("models"),
         crate::home::prdt_home().join("models"),
     ];
-    #[cfg(windows)]
-    {
-        search_roots.push(PathBuf::from(r"E:\Peridot CLI\models"));
-        search_roots.push(PathBuf::from(r"E:\Peridot\models"));
-    }
     for root in search_roots {
         if !root.is_dir() {
             continue;

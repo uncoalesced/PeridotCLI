@@ -257,6 +257,109 @@ fn compute_state(checks: &[VerifyCheckResult]) -> VerifyState {
     }
 }
 
+/// Default-FAIL verification criterion entry (inspired by cwc-long-running-agents).
+/// A criterion cannot transition to `passes = true` without a non-empty evidence path/reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationCriterion {
+    pub id: String,
+    pub description: String,
+    pub passes: bool,
+    pub evidence: Option<String>,
+}
+
+/// Persist or update a default-FAIL criteria ledger at `<scratch>/verify_criteria.json`.
+pub fn record_criterion(
+    scratch: &Path,
+    id: &str,
+    description: &str,
+    passes: bool,
+    evidence: Option<&str>,
+) -> Result<Vec<VerificationCriterion>, String> {
+    if passes && evidence.map(|e| e.trim().is_empty()).unwrap_or(true) {
+        return Err(format!("criterion '{id}' cannot pass without observed evidence"));
+    }
+    let path = scratch.join("verify_criteria.json");
+    let mut items = load_criteria(scratch);
+    if let Some(existing) = items.iter_mut().find(|c| c.id == id) {
+        existing.description = description.to_string();
+        existing.passes = passes;
+        existing.evidence = evidence.map(str::to_string);
+    } else {
+        items.push(VerificationCriterion {
+            id: id.to_string(),
+            description: description.to_string(),
+            passes,
+            evidence: evidence.map(str::to_string),
+        });
+    }
+    let arr: Vec<Value> = items
+        .iter()
+        .map(|c| {
+            let mut m = obj([
+                ("id", c.id.as_str().into()),
+                ("description", c.description.as_str().into()),
+                ("passes", c.passes.into()),
+            ]);
+            if let Some(ev) = &c.evidence {
+                m.set("evidence", ev.as_str().into());
+            }
+            m
+        })
+        .collect();
+    let _ = fs::create_dir_all(scratch);
+    tools::write_atomic(&path, pjson::dumps(&Value::Arr(arr)).as_bytes())?;
+    Ok(items)
+}
+
+pub fn load_criteria(scratch: &Path) -> Vec<VerificationCriterion> {
+    let path = scratch.join("verify_criteria.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(val) = pjson::parse(&raw) else {
+        return Vec::new();
+    };
+    val.as_arr()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    Some(VerificationCriterion {
+                        id: v.get("id")?.as_str()?.to_string(),
+                        description: v.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+                        passes: v.get("passes").map(|b| b.truthy()).unwrap_or(false),
+                        evidence: v.get("evidence").and_then(Value::as_str).map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Format a fresh-context read-only evaluator prompt for independent diff/criteria grading.
+pub fn evaluator_prompt(goal: &str, diff_stat: &str, criteria: &[VerificationCriterion]) -> String {
+    let mut lines = vec![
+        "You are an independent read-only evaluator. Do NOT edit files.".to_string(),
+        format!("Goal: {goal}"),
+        "Return PASS only if every criterion has concrete evidence; otherwise NEEDS_WORK with gaps.".to_string(),
+    ];
+    if !criteria.is_empty() {
+        lines.push("Criteria:".to_string());
+        for c in criteria {
+            lines.push(format!(
+                "- [{}] {}: {} (evidence: {})",
+                if c.passes { "PASS" } else { "FAIL" },
+                c.id,
+                c.description,
+                c.evidence.as_deref().unwrap_or("none")
+            ));
+        }
+    }
+    if !diff_stat.trim().is_empty() {
+        lines.push(format!("Diff summary:\n{}", diff_stat.trim()));
+    }
+    lines.join("\n")
+}
+
 /// Run workspace verification using configured commands or deterministic auto-discovery.
 pub fn run_verify(ctx: &tools::Ctx, cfg: &VerifyConfig, interactive_approve: bool) -> VerifyReport {
     let path_env = std::env::var_os("PATH");
@@ -606,5 +709,13 @@ mod tests {
         // checks_json serializes check fields cleanly
         let json_arr = checks_json(&mixed);
         assert_eq!(json_arr.as_arr().map(|a| a.len()), Some(2));
+
+        // Default-FAIL criteria ledger requires evidence to mark pass
+        let crit_scratch = auto_ws.join("crit");
+        assert!(record_criterion(&crit_scratch, "c1", "tests pass", true, None).is_err());
+        let saved = record_criterion(&crit_scratch, "c1", "tests pass", true, Some("cargo test ok")).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].passes);
+        assert!(evaluator_prompt("fix bug", "1 file", &saved).contains("read-only evaluator"));
     }
 }
