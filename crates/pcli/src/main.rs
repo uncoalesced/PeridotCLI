@@ -402,6 +402,33 @@ pub(crate) fn build_exec_tool_specs(
     list
 }
 
+pub(crate) fn init_mcp_manager(
+    cfg: &BTreeMap<String, String>,
+    root: &Path,
+    secret_vars: &[String],
+) -> Result<Option<std::rc::Rc<tools::mcp::McpManager>>, String> {
+    let configs = tools::mcp::configs_from_map(cfg)?;
+    if configs.is_empty() {
+        return Ok(None);
+    }
+    let mgr = tools::mcp::McpManager::from_configs(configs, root, secret_vars)?;
+    Ok(Some(std::rc::Rc::new(mgr)))
+}
+
+pub(crate) fn mcp_tool_specs(mgr: Option<&std::rc::Rc<tools::mcp::McpManager>>) -> Vec<llm::ToolSpec> {
+    let Some(mgr) = mgr else {
+        return Vec::new();
+    };
+    mgr.tools()
+        .into_iter()
+        .map(|t| llm::ToolSpec {
+            name: t.exposed_name.clone(),
+            description: t.description.clone(),
+            parameters: t.parameters.clone(),
+        })
+        .collect()
+}
+
 pub(crate) fn wire_ctx_handlers(
     ctx: &mut tools::Ctx,
     cfg: &BTreeMap<String, String>,
@@ -410,6 +437,7 @@ pub(crate) fn wire_ctx_handlers(
     enable_role_delegate: bool,
     shared_local_engine: Option<std::rc::Rc<std::cell::RefCell<Option<engine::RunningEngine>>>>,
     on_delegate_fallback: Option<Box<dyn Fn(&str, &str, &str)>>,
+    mcp_manager: Option<std::rc::Rc<tools::mcp::McpManager>>,
 ) {
     let on = |k: &str| cfg.get(k).map(|v| v != "false").unwrap_or(true);
     ctx.secret_vars.extend(custom_env_keys(cfg));
@@ -488,6 +516,10 @@ pub(crate) fn wire_ctx_handlers(
         }
         _ => Err(format!("unknown learning tool '{tool_name}'")),
     }));
+    if let Some(mgr) = mcp_manager {
+        ctx.mcp_policies = mgr.policies();
+        ctx.mcp_handler = Some(Box::new(move |tool_name, args| mgr.call_tool(tool_name, args)));
+    }
 }
 
 fn exec(argv: &[String]) -> Result<(), (bool, String)> {
@@ -582,7 +614,11 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
             Vec::new(),
         ),
     };
-    let tools_list = build_exec_tool_specs(&cfg, &spec.name, &spec.kind, spec.model.as_deref(), disable_delegation);
+    let mut mcp_secret_vars = ctx.secret_vars.clone();
+    mcp_secret_vars.extend(custom_env_keys(&cfg));
+    let mcp_mgr = init_mcp_manager(&cfg, &ctx.root, &mcp_secret_vars).map_err(fail)?;
+    let mut tools_list = build_exec_tool_specs(&cfg, &spec.name, &spec.kind, spec.model.as_deref(), disable_delegation);
+    tools_list.extend(mcp_tool_specs(mcp_mgr.as_ref()));
     let eff_overrides = llm::effort::overrides_from_config(&cfg);
     let eff_profile = llm::effort::resolve_effort_profile(&spec.kind, spec.model.as_deref().unwrap_or(""), None, &eff_overrides);
     let req_effort = get("defaults.effort")
@@ -657,6 +693,7 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
         enable_role_delegate,
         None,
         on_delegate_fallback,
+        mcp_mgr,
     );
 
     let prompt = llm::Message::User(a.prompt.clone());

@@ -2161,6 +2161,7 @@ struct TurnCtx<'a> {
     attached_roots: &'a [PathBuf],
     sessions_dir: Option<&'a PathBuf>,
     checkpoint_id: &'a str,
+    mcp_manager: Option<&'a Rc<tools::mcp::McpManager>>,
     palette: Palette,
 }
 
@@ -2303,15 +2304,17 @@ fn execute_agent_turn(
         has_delegate,
         Some(Rc::clone(&tc.shared_local_engine)),
         on_delegate_fallback,
+        tc.mcp_manager.cloned(),
     );
 
     let skills_cat = agent::skills::format_catalog(tc.discovered_skills, is_local);
-    let tool_list = crate::build_tool_specs(
+    let mut tool_list = crate::build_tool_specs(
         tc.cfg,
         &runtime.provider_name,
         &runtime.kind,
         runtime.model.as_deref(),
     );
+    tool_list.extend(crate::mcp_tool_specs(tc.mcp_manager));
 
     let hist_before = history.len();
     let prompt_msg = Message::User(prompt_text.to_string());
@@ -2583,6 +2586,15 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
     let mut scroll_guard = ScrollRegionGuard::enter(bottom_dock && setup::is_stdin_tty() && !p.reset.is_empty(), term_w, term_h, p);
 
     let shared_local_engine: Rc<RefCell<Option<engine::RunningEngine>>> = Rc::new(RefCell::new(None));
+    let mut mcp_secret_vars: Vec<String> = tools::SECRET_VARS.iter().map(|s| s.to_string()).collect();
+    mcp_secret_vars.extend(crate::custom_env_keys(&cfg));
+    let mut mcp_manager = match crate::init_mcp_manager(&cfg, &canon_root, &mcp_secret_vars) {
+        Ok(mgr) => mgr,
+        Err(e) => {
+            println!("{}[warn]{} mcp init failed: {}", p.error, p.reset, term_safe(&e));
+            None
+        }
+    };
     let mut sessions_dir = on_cfg(&cfg, "sessions.enabled").then(|| crate::data_dir(&cfg).join("sessions"));
     let mut session: Option<agent::session::Session> = None;
     let mut history: Vec<Message> = Vec::new();
@@ -2758,12 +2770,13 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                 "/context" => {
                     let is_local = engine::is_local_kind(&runtime.kind);
                     let skills_cat = agent::skills::format_catalog(&discovered_skills, is_local);
-                    let tool_list = crate::build_tool_specs(
+                    let mut tool_list = crate::build_tool_specs(
                         &cfg,
                         &runtime.provider_name,
                         &runtime.kind,
                         runtime.model.as_deref(),
                     );
+                    tool_list.extend(crate::mcp_tool_specs(mcp_manager.as_ref()));
                     let report = format_context_report(
                         arg1,
                         arg2,
@@ -3218,6 +3231,16 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                     profile = agent::user_profile(&canon_root, Some(&home::prdt_home()));
                     discovered_skills = load_skills(&cfg);
                     sessions_dir = on_cfg(&cfg, "sessions.enabled").then(|| crate::data_dir(&cfg).join("sessions"));
+                    drop(mcp_manager);
+                    let mut mcp_secret_vars: Vec<String> = tools::SECRET_VARS.iter().map(|s| s.to_string()).collect();
+                    mcp_secret_vars.extend(crate::custom_env_keys(&cfg));
+                    mcp_manager = match crate::init_mcp_manager(&cfg, &canon_root, &mcp_secret_vars) {
+                        Ok(mgr) => mgr,
+                        Err(e) => {
+                            println!("{}[warn]{} mcp reload failed: {}", p.error, p.reset, term_safe(&e));
+                            None
+                        }
+                    };
                     let (ep, eff, th) = refresh_effort_state(&runtime, &cfg, &model_cache, &active_effort);
                     effort_profile = ep;
                     active_effort = eff;
@@ -3273,6 +3296,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         attached_roots: &attached_roots,
                         sessions_dir: sessions_dir.as_ref(),
                         checkpoint_id: &checkpoint_id,
+                        mcp_manager: mcp_manager.as_ref(),
                         palette: p,
                     };
                     execute_agent_turn(&review_prompt, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
@@ -3301,6 +3325,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         attached_roots: &attached_roots,
                         sessions_dir: sessions_dir.as_ref(),
                         checkpoint_id: &checkpoint_id,
+                        mcp_manager: mcp_manager.as_ref(),
                         palette: p,
                     };
                     execute_agent_turn(&lp, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
@@ -3330,6 +3355,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         attached_roots: &attached_roots,
                         sessions_dir: sessions_dir.as_ref(),
                         checkpoint_id: &checkpoint_id,
+                        mcp_manager: mcp_manager.as_ref(),
                         palette: p,
                     };
                     execute_agent_turn(&rp, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
@@ -3361,6 +3387,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         attached_roots: &attached_roots,
                         sessions_dir: sessions_dir.as_ref(),
                         checkpoint_id: &checkpoint_id,
+                        mcp_manager: mcp_manager.as_ref(),
                         palette: p,
                     };
                     execute_agent_turn(&ep, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
@@ -3460,6 +3487,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
             attached_roots: &attached_roots,
             sessions_dir: sessions_dir.as_ref(),
             checkpoint_id: &checkpoint_id,
+            mcp_manager: mcp_manager.as_ref(),
             palette: p,
         };
         execute_agent_turn(&input, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
