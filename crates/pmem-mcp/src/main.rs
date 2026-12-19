@@ -372,24 +372,10 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn test_scratch(name: &str) -> PathBuf {
-        if let Ok(v) = std::env::var("PERIDOT_TEST_SCRATCH") {
-            let t = v.trim();
-            if !t.is_empty() {
-                return PathBuf::from(t).join(name);
-            }
-        }
-        #[cfg(windows)]
-        if Path::new(r"E:\").is_dir() {
-            return PathBuf::from(r"E:\Peridot-scratch\pmem-tests").join(name);
-        }
-        std::env::temp_dir().join("peridot-cli-tests").join(name)
-    }
-
     #[test]
     fn test_pmem_mcp_rpc_roundtrip() {
         let pid = std::process::id();
-        let scratch = test_scratch(&format!("pmem_mcp_test_{pid}"));
+        let scratch = pmem::test_scratch_dir(&format!("pmem_mcp_test_{pid}"));
         let _ = fs::remove_dir_all(&scratch);
         fs::create_dir_all(&scratch).unwrap();
 
@@ -503,7 +489,7 @@ mod tests {
     #[test]
     fn test_negative_budget_does_not_wrap() {
         let pid = std::process::id();
-        let scratch = test_scratch(&format!("pmem_mcp_neg_{pid}"));
+        let scratch = pmem::test_scratch_dir(&format!("pmem_mcp_neg_{pid}"));
         let _ = fs::remove_dir_all(&scratch);
         fs::create_dir_all(&scratch).unwrap();
         let cfg = pmem::MemoryConfig::default();

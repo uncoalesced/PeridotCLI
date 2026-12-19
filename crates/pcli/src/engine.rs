@@ -306,7 +306,6 @@ pub fn build_local_model_handler(
     workspace_root: PathBuf,
     engine_holder: std::rc::Rc<RefCell<Option<RunningEngine>>>,
 ) -> Box<dyn Fn(&str, Option<&str>) -> Result<String, String>> {
-    let local_kind = resolve_local_engine_kind(&cfg);
     let local_url = cfg
         .get("engine.base_url")
         .cloned()
@@ -316,6 +315,7 @@ pub fn build_local_model_handler(
         .and_then(|p| Path::new(p).file_stem().and_then(|s| s.to_str()).map(str::to_string))
         .unwrap_or_else(|| "local".to_string());
 
+    let local_kind = resolve_local_engine_kind(&cfg);
     Box::new(move |prompt: &str, system: Option<&str>| {
         if engine_holder.borrow().is_none() {
             let eng = ensure_local_engine(&local_url, &cfg, &workspace_root, &mut |msg| {
@@ -652,6 +652,9 @@ mod tests {
 
         cfg.insert("engine.kind".into(), "llama-server".into());
         assert_eq!(resolve_local_engine_kind(&cfg), "llama-server");
+
+        cfg.insert("engine.kind".into(), "strata-poly".into());
+        assert_eq!(resolve_local_engine_kind(&cfg), "strata-poly");
 
         let mut role_cfg = BTreeMap::new();
         role_cfg.insert("models.roles.coder".into(), "anthropic:claude-opus-5-5".into());
