@@ -1942,7 +1942,38 @@ fn format_context_report(
     usage_tracker: &UsageTracker,
     max_tokens: i64,
 ) -> String {
-    let sections = agent::system_prompt_sections(heart, mind_snap, docs, profile, skills_cat);
+    let last_user = history
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::User(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .unwrap_or("");
+    let ws_exts_owned = crate::collect_workspace_exts(canon_root);
+    let ws_exts: Vec<&str> = ws_exts_owned.iter().map(String::as_str).collect();
+    let tool_names: Vec<&str> = tools_list.iter().map(|t| t.name.as_str()).collect();
+    let assembled = agent::system_prompt_sections_for_context(
+        &agent::prompts::PromptContext {
+            provider_kind: if is_local { "llama-server" } else { "other" },
+            model: None,
+            runtime: if is_local {
+                agent::prompts::RuntimeProfile::Local
+            } else {
+                agent::prompts::RuntimeProfile::Cloud
+            },
+            user_prompt: last_user,
+            workspace_exts: &ws_exts,
+            tool_names: &tool_names,
+            allow_diffusion: false,
+        },
+        heart,
+        mind_snap,
+        docs,
+        profile,
+        skills_cat,
+    );
+    let sections = assembled.sections;
     let sys_bytes: usize = sections.iter().map(|(_, s)| s.len()).sum();
     let tools_bytes = agent::tool_schema_bytes(tools_list);
     let history_json = export_history_json(history);
@@ -2030,6 +2061,18 @@ fn format_context_report(
         "Context breakdown (all per-section token counts are est. (bytes/3.8)): total={} bytes (~{} est. tokens)",
         sys_bytes + tools_bytes + pruned_history_bytes,
         total_est
+    ));
+    lines.push(format!(
+        "Prompt engine: runtime={} family={} dedup={} scenarios=[{}] assemble={}us",
+        assembled.runtime.as_str(),
+        assembled.provider_family.as_str(),
+        assembled.dedup_applied,
+        if assembled.matched_scenarios.is_empty() {
+            "none".to_string()
+        } else {
+            assembled.matched_scenarios.join(", ")
+        },
+        assembled.elapsed_us
     ));
     for (name, body) in &sections {
         lines.push(format!(
@@ -2320,8 +2363,32 @@ fn execute_agent_turn(
     let prompt_msg = Message::User(prompt_text.to_string());
     history.push(prompt_msg.clone());
 
+    let ws_exts_owned = crate::collect_workspace_exts(tc.canon_root);
+    let ws_exts: Vec<&str> = ws_exts_owned.iter().map(String::as_str).collect();
+    let tool_names: Vec<&str> = tool_list.iter().map(|t| t.name.as_str()).collect();
+    let assembled = agent::system_prompt_sections_for_context(
+        &agent::prompts::PromptContext {
+            provider_kind: &runtime.kind,
+            model: runtime.model.as_deref(),
+            runtime: if is_local {
+                agent::prompts::RuntimeProfile::Local
+            } else {
+                agent::prompts::RuntimeProfile::Cloud
+            },
+            user_prompt: prompt_text,
+            workspace_exts: &ws_exts,
+            tool_names: &tool_names,
+            allow_diffusion: crate::diffusion_allowed(tc.cfg),
+        },
+        tc.heart,
+        tc.mind_snap,
+        tc.docs,
+        tc.profile,
+        &skills_cat,
+    );
+
     let req = llm::ChatRequest {
-        system: agent::system_prompt_with_heart(tc.heart, tc.mind_snap, tc.docs, tc.profile, &skills_cat),
+        system: assembled.full_text,
         messages: history.clone(),
         tools: tool_list,
         max_tokens: tc.opts.max_tokens,

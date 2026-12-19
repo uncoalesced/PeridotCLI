@@ -18,6 +18,7 @@ pub enum Event {
 }
 
 pub mod learning;
+pub mod prompts;
 pub mod session;
 pub mod skills;
 pub mod trace;
@@ -110,6 +111,17 @@ pub fn system_prompt(docs: &str) -> String {
 
 pub fn system_prompt_full(docs: &str, profile: &str, skills_catalog: &str) -> String {
     system_prompt_with_heart("", "", docs, profile, skills_catalog)
+}
+
+pub fn system_prompt_sections_for_context(
+    ctx: &prompts::PromptContext<'_>,
+    heart: &str,
+    mind_snapshot: &str,
+    docs: &str,
+    profile: &str,
+    skills_catalog: &str,
+) -> prompts::AssembledPrompt {
+    prompts::assemble(ctx, heart, mind_snapshot, docs, profile, skills_catalog)
 }
 
 pub fn system_prompt_sections(

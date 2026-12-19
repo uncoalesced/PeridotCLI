@@ -427,6 +427,35 @@ pub(crate) fn init_mcp_manager(
     Ok(Some(std::rc::Rc::new(mgr)))
 }
 
+pub(crate) fn diffusion_allowed(cfg: &BTreeMap<String, String>) -> bool {
+    let on = |k: &str| cfg.get(k).map(|v| v.trim().eq_ignore_ascii_case("true")).unwrap_or(false);
+    on("media.enabled") && on("media.allow_diffusion")
+}
+
+pub(crate) fn collect_workspace_exts(root: &Path) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    let mut budget = 64usize;
+    for dir in [root.to_path_buf(), root.join("src")] {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for entry in rd.flatten() {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                    let lower = ext.to_ascii_lowercase();
+                    if !lower.is_empty() && lower.len() <= 8 {
+                        set.insert(lower);
+                    }
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
 pub(crate) fn discover_skills(root: &Path, cfg: &BTreeMap<String, String>) -> Vec<agent::skills::SkillMeta> {
     let mut extras = vec![home::skills_dir()];
     extras.extend(plugins::enabled_skills_dirs(&home::plugins_dir(), cfg));
@@ -724,8 +753,31 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
     save(&prompt);
     let mut messages = history;
     messages.push(prompt);
+    let ws_exts_owned = collect_workspace_exts(&ctx.root);
+    let ws_exts: Vec<&str> = ws_exts_owned.iter().map(String::as_str).collect();
+    let tool_names: Vec<&str> = tools_list.iter().map(|t| t.name.as_str()).collect();
+    let assembled = agent::system_prompt_sections_for_context(
+        &agent::prompts::PromptContext {
+            provider_kind: &spec.kind,
+            model: spec.model.as_deref(),
+            runtime: if is_local {
+                agent::prompts::RuntimeProfile::Local
+            } else {
+                agent::prompts::RuntimeProfile::Cloud
+            },
+            user_prompt: &a.prompt,
+            workspace_exts: &ws_exts,
+            tool_names: &tool_names,
+            allow_diffusion: diffusion_allowed(&cfg),
+        },
+        &heart,
+        &mind_snap,
+        &docs,
+        &profile,
+        &skills_cat,
+    );
     let req = llm::ChatRequest {
-        system: agent::system_prompt_with_heart(&heart, &mind_snap, &docs, &profile, &skills_cat),
+        system: assembled.full_text,
         messages,
         tools: tools_list,
         max_tokens: a.max_tokens,
