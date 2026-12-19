@@ -31,6 +31,7 @@ pub const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd { name: "/provider", desc: "Switch provider (llama-server, strata-poly, nim, anthropic, openai, gemini)" },
     SlashCmd { name: "/workspace", desc: "Manage attached workspace folders (list | add <dir> | remove <dir>)" },
     SlashCmd { name: "/theme", desc: "Switch persistent theme (peridot, uncoalesced, obsidian, amber, phosphor)" },
+    SlashCmd { name: "/wire", desc: "Toggle or check native Agent Wire live internet access (/wire [on|off|status])" },
     SlashCmd { name: "/skills", desc: "List, install, pin, or unarchive skills (/skills install|pin|unarchive)" },
     SlashCmd { name: "/learn", desc: "Distill this workflow or topic into a reusable skill (/learn [topic])" },
     SlashCmd { name: "/reflect", desc: "Save durable session learnings into pmem, MIND.md, or skills" },
@@ -38,11 +39,18 @@ pub const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd { name: "/memory", desc: "Run pmem recall or focus (/memory <path|symbol>)" },
     SlashCmd { name: "/init", desc: "Initialize .peridot/memory, AGENTS.md, and USER.md" },
     SlashCmd { name: "/review", desc: "Review uncommitted git changes" },
+    SlashCmd { name: "/ponytail", desc: "Set coding discipline level or checklist (/ponytail [off|lite|full|ultra|review|audit])" },
+    SlashCmd { name: "/debt", desc: "Scan workspace for `shortcut:` / `ponytail:` debt markers" },
+    SlashCmd { name: "/projects", desc: "List or prune registered projects (/projects [list|prune])" },
     SlashCmd { name: "/doctor", desc: "Verify .prdt home, local engine, API keys, and zero telemetry" },
     SlashCmd { name: "/btw", desc: "Ask a one-shot side question without adding to session" },
     SlashCmd { name: "/new", desc: "Start a fresh session and clear history" },
-    SlashCmd { name: "/undo", desc: "Remove the last user/assistant exchange" },
+    SlashCmd { name: "/undo", desc: "Remove the last user/assistant exchange (--changes also restores latest checkpoint)" },
+    SlashCmd { name: "/checkpoints", desc: "List recorded file checkpoints in this session" },
+    SlashCmd { name: "/restore", desc: "Restore files from a checkpoint (/restore <cp-id|last> [path] [--force])" },
+    SlashCmd { name: "/diff", desc: "Show file diff for a checkpoint (/diff [cp-id])" },
     SlashCmd { name: "/compact", desc: "Summarize older turns to free context" },
+    SlashCmd { name: "/context", desc: "Inspect prompt sections, budget, pruning, and compaction (/context [budget|explain <sec>])" },
     SlashCmd { name: "/fork", desc: "Branch current conversation into a new session" },
     SlashCmd { name: "/export", desc: "Export session messages as JSON" },
     SlashCmd { name: "/reload", desc: "Reload config, AGENTS.md, USER.md, and skills" },
@@ -784,7 +792,7 @@ fn print_banner(
 fn print_tui_help(p: Palette) {
     println!("{}Peridot Interactive Commands:{}", p.accent, p.reset);
     for cmd in SLASH_COMMANDS {
-        println!("  {}{:<13}{} {}", p.secondary, cmd.name, p.reset, cmd.desc);
+        println!("  {}{:<14}{} {}", p.secondary, cmd.name, p.reset, cmd.desc);
     }
 }
 
@@ -1624,16 +1632,7 @@ pub fn resolve_model_shortcut(
 }
 
 /// Audit #5: Clear provider-specific raw blocks when switching between providers so Anthropic/Gemini never collide.
-pub fn sanitize_history_on_provider_switch(history: &mut [Message], old_kind: &str, new_kind: &str) {
-    if old_kind == new_kind {
-        return;
-    }
-    for m in history.iter_mut() {
-        if let Message::Assistant { raw, .. } = m {
-            *raw = None;
-        }
-    }
-}
+pub use llm::sanitize_history_on_provider_switch;
 
 /// Audit #6: Choose a compaction boundary that keeps every `ToolUse -> ToolResults` pair intact.
 pub fn safe_compact_split(history: &[Message], keep_tail: usize) -> usize {
@@ -1857,6 +1856,286 @@ fn undo_last_exchange(history: &mut Vec<Message>) -> usize {
     before.saturating_sub(history.len())
 }
 
+fn checkpoint_store_for(cfg: &BTreeMap<String, String>, checkpoint_id: &str) -> tools::checkpoint::CheckpointStore {
+    tools::checkpoint::CheckpointStore::new(crate::data_dir(cfg).join("checkpoints").join(checkpoint_id))
+}
+
+fn resolve_checkpoint_path_filter(canon_root: &Path, raw: &str) -> PathBuf {
+    let joined = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        canon_root.join(raw)
+    };
+    tools::resolve_normalized(&joined).unwrap_or(joined)
+}
+
+fn parse_restore_args(rest: &str, canon_root: &Path) -> Result<(String, Option<PathBuf>, bool), String> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let force = tokens.iter().any(|&t| t == "--force");
+    let pos: Vec<&str> = tokens.into_iter().filter(|&t| t != "--force").collect();
+    if pos.is_empty() || pos.len() > 2 {
+        return Err("usage: /restore <cp-id|last> [path] [--force]".into());
+    }
+    let target = pos[0].to_string();
+    let path_filter = pos.get(1).map(|p| resolve_checkpoint_path_filter(canon_root, p));
+    Ok((target, path_filter, force))
+}
+
+fn print_restore_report(rep: &tools::checkpoint::RestoreReport, p: Palette) {
+    if rep.restored.is_empty() && rep.conflicts.is_empty() && rep.secret_skipped.is_empty() {
+        println!("{}[restore]{} {} had no files to restore", p.muted, p.reset, rep.cp_id);
+        return;
+    }
+    for f in &rep.restored {
+        let verb = match f.action {
+            tools::checkpoint::RestoreAction::Restored => "restored",
+            tools::checkpoint::RestoreAction::RemovedNewFile => "removed new file",
+            tools::checkpoint::RestoreAction::AlreadyAbsent => "already absent",
+        };
+        println!("{}[restore]{} {} ({}): {}", p.accent, p.reset, rep.cp_id, verb, term_safe(&f.path));
+    }
+    for c in &rep.conflicts {
+        println!(
+            "{}[conflict]{} {}: {} (left untouched; use --force to override)",
+            p.error,
+            p.reset,
+            term_safe(&c.path),
+            term_safe(&c.reason)
+        );
+    }
+    for s in &rep.secret_skipped {
+        println!(
+            "{}[secret]{} {}: secret_skipped (never stored or automatically restored)",
+            p.muted,
+            p.reset,
+            term_safe(s)
+        );
+    }
+}
+
+fn undo_with_changes(
+    history: &mut Vec<Message>,
+    session: &mut Option<agent::session::Session>,
+    store: &tools::checkpoint::CheckpointStore,
+) -> (usize, Result<tools::checkpoint::RestoreReport, String>) {
+    let removed = if history.is_empty() {
+        0
+    } else {
+        *session = None;
+        undo_last_exchange(history)
+    };
+    let restore_res = store.restore("last", None, false);
+    (removed, restore_res)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_context_report(
+    mode: Option<&str>,
+    target: Option<&str>,
+    canon_root: &Path,
+    mem_cfg: &pmem::MemoryConfig,
+    is_local: bool,
+    heart: &str,
+    mind_snap: &str,
+    docs: &str,
+    profile: &str,
+    discovered_skills: &[agent::skills::SkillMeta],
+    skills_cat: &str,
+    tools_list: &[llm::ToolSpec],
+    history: &[Message],
+    usage_tracker: &UsageTracker,
+    max_tokens: i64,
+) -> String {
+    let last_user = history
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::User(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .unwrap_or("");
+    let ws_exts_owned = crate::collect_workspace_exts(canon_root);
+    let ws_exts: Vec<&str> = ws_exts_owned.iter().map(String::as_str).collect();
+    let tool_names: Vec<&str> = tools_list.iter().map(|t| t.name.as_str()).collect();
+    let assembled = agent::system_prompt_sections_for_context(
+        &agent::prompts::PromptContext {
+            provider_kind: if is_local { "llama-server" } else { "other" },
+            model: None,
+            runtime: if is_local {
+                agent::prompts::RuntimeProfile::Local
+            } else {
+                agent::prompts::RuntimeProfile::Cloud
+            },
+            user_prompt: last_user,
+            workspace_exts: &ws_exts,
+            tool_names: &tool_names,
+            allow_diffusion: false,
+        },
+        heart,
+        mind_snap,
+        docs,
+        profile,
+        skills_cat,
+    );
+    let sections = assembled.sections;
+    let sys_bytes: usize = sections.iter().map(|(_, s)| s.len()).sum();
+    let tools_bytes = agent::tool_schema_bytes(tools_list);
+    let history_json = export_history_json(history);
+    let history_bytes = history_json.len();
+    let dummy_req = llm::ChatRequest {
+        system: String::new(),
+        messages: history.to_vec(),
+        tools: Vec::new(),
+        max_tokens,
+        effort: None,
+        thinking: false,
+    };
+    let (pruned_req, prune_stats) = agent::prune_request_for_model_with_stats(&dummy_req);
+    let pruned_history_bytes = export_history_json(&pruned_req.messages).len();
+    let cap_notices = agent::context_cap_notices(heart, docs, profile, discovered_skills, skills_cat, is_local);
+    let split = safe_compact_split(history, 2);
+
+    let est = |bytes: usize| -> usize {
+        if bytes == 0 {
+            0
+        } else {
+            ((bytes as f64) / 3.8).ceil().max(1.0) as usize
+        }
+    };
+
+    if matches!(mode, Some("explain")) {
+        let Some(sec) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+            return "usage: /context explain <section|fact-id>".into();
+        };
+        if let Some((name, body)) = sections.iter().find(|(k, _)| k.eq_ignore_ascii_case(sec)) {
+            let mut out = format!(
+                "Section '{name}': {} bytes, est. (bytes/3.8) = ~{} tokens\n",
+                body.len(),
+                est(body.len())
+            );
+            if !cap_notices.is_empty() {
+                out.push_str(&format!("Cap notices: {}\n", cap_notices.join("; ")));
+            }
+            let preview: String = body.trim().chars().take(400).collect();
+            out.push_str(&format!("Preview:\n{preview}"));
+            return out;
+        }
+        if sec.eq_ignore_ascii_case("tools") {
+            let names: Vec<&str> = tools_list.iter().map(|t| t.name.as_str()).collect();
+            return format!(
+                "Section 'tools': {} schemas, {} bytes, est. (bytes/3.8) = ~{} tokens\nTools: {}",
+                tools_list.len(),
+                tools_bytes,
+                est(tools_bytes),
+                names.join(", ")
+            );
+        }
+        if sec.eq_ignore_ascii_case("history") {
+            return format!(
+                "Section 'history': {} messages, {} bytes raw ({} bytes after pruning), est. (bytes/3.8) = ~{} tokens\nPruneStats: total={} kept_full={} pruned={} bytes_saved={}; compact split idx={}",
+                history.len(),
+                history_bytes,
+                pruned_history_bytes,
+                est(pruned_history_bytes),
+                prune_stats.total_results,
+                prune_stats.kept_full,
+                prune_stats.pruned,
+                prune_stats.bytes_saved,
+                split
+            );
+        }
+        if mem_cfg.enabled {
+            if let Ok(trace) = pmem::trace(canon_root, sec, false) {
+                return trace;
+            }
+            if sec.eq_ignore_ascii_case("memory") || sec.eq_ignore_ascii_case("pmem") {
+                return pmem::recall(canon_root, mem_cfg, None, None, None, None, None, false)
+                    .unwrap_or_else(|e| format!("pmem recall unavailable: {e}"));
+            }
+        }
+        return format!(
+            "unknown context section '{sec}' (available: {}, tools, history, memory)",
+            sections.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ")
+        );
+    }
+
+    let mut lines = Vec::new();
+    let total_est = est(sys_bytes + tools_bytes + pruned_history_bytes);
+    lines.push(format!(
+        "Context breakdown (all per-section token counts are est. (bytes/3.8)): total={} bytes (~{} est. tokens)",
+        sys_bytes + tools_bytes + pruned_history_bytes,
+        total_est
+    ));
+    lines.push(format!(
+        "Prompt engine: runtime={} family={} dedup={} scenarios=[{}] assemble={}us",
+        assembled.runtime.as_str(),
+        assembled.provider_family.as_str(),
+        assembled.dedup_applied,
+        if assembled.matched_scenarios.is_empty() {
+            "none".to_string()
+        } else {
+            assembled.matched_scenarios.join(", ")
+        },
+        assembled.elapsed_us
+    ));
+    for (name, body) in &sections {
+        lines.push(format!(
+            "  {:<18} {:>6} bytes  est. (bytes/3.8) ~{} tok",
+            name,
+            body.len(),
+            est(body.len())
+        ));
+    }
+    lines.push(format!(
+        "  {:<18} {:>6} bytes  est. (bytes/3.8) ~{} tok ({} tools)",
+        "tools_schema",
+        tools_bytes,
+        est(tools_bytes),
+        tools_list.len()
+    ));
+    lines.push(format!(
+        "  {:<18} {:>6} bytes  est. (bytes/3.8) ~{} tok ({} msgs; raw {} bytes)",
+        "history_pruned",
+        pruned_history_bytes,
+        est(pruned_history_bytes),
+        history.len(),
+        history_bytes
+    ));
+    lines.push(format!(
+        "  pruning: total_results={} kept_full={} pruned={} bytes_saved={} | compact_split={}/{}",
+        prune_stats.total_results,
+        prune_stats.kept_full,
+        prune_stats.pruned,
+        prune_stats.bytes_saved,
+        split,
+        history.len()
+    ));
+    if let Some(u) = usage_tracker.last_turn {
+        let cached = u.cached_input.map(|c| format!(", cached={c}")).unwrap_or_default();
+        lines.push(format!(
+            "  exact usage (last turn): input={}, output={}{} | session totals: input={}, output={}, cached={}",
+            u.input,
+            u.output,
+            cached,
+            usage_tracker.total_input,
+            usage_tracker.total_output,
+            usage_tracker.total_cached
+        ));
+    } else {
+        lines.push("  exact usage: (none recorded yet this session)".into());
+    }
+    if !matches!(mode, Some("budget")) && !cap_notices.is_empty() {
+        lines.push(format!("  cap notices: {}", cap_notices.join("; ")));
+    } else if matches!(mode, Some("budget")) {
+        lines.push(format!(
+            "  budget: max_tokens={} | cap_notices={}",
+            max_tokens,
+            if cap_notices.is_empty() { "none".into() } else { cap_notices.join("; ") }
+        ));
+    }
+    lines.join("\n")
+}
+
 fn export_history_json(history: &[Message]) -> String {
     let arr = pjson::Value::Arr(history.iter().map(Message::to_json).collect());
     pjson::dumps(&arr)
@@ -1889,6 +2168,27 @@ fn on_cfg(cfg: &BTreeMap<String, String>, k: &str) -> bool {
     cfg.get(k).map(|v| v != "false").unwrap_or(true)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct UsageTracker {
+    last_turn: Option<llm::Usage>,
+    total_input: u64,
+    total_output: u64,
+    total_cached: u64,
+}
+
+impl UsageTracker {
+    fn record(&mut self, input: u64, output: u64, cached_input: Option<u64>) {
+        self.last_turn = Some(llm::Usage { input, output, cached_input });
+        self.total_input = self.total_input.saturating_add(input);
+        self.total_output = self.total_output.saturating_add(output);
+        self.total_cached = self.total_cached.saturating_add(cached_input.unwrap_or(0));
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 struct TurnCtx<'a> {
     canon_root: &'a Path,
     scratch: &'a Path,
@@ -1907,6 +2207,8 @@ struct TurnCtx<'a> {
     thinking_on: bool,
     attached_roots: &'a [PathBuf],
     sessions_dir: Option<&'a PathBuf>,
+    checkpoint_id: &'a str,
+    mcp_manager: Option<&'a Rc<tools::mcp::McpManager>>,
     palette: Palette,
 }
 
@@ -1918,6 +2220,7 @@ fn execute_agent_turn(
     session: &mut Option<agent::session::Session>,
     session_tool_calls: &mut usize,
     next_compact_hint_at: &mut usize,
+    usage_tracker: &mut UsageTracker,
 ) {
     let p = tc.palette;
     if runtime.provider.is_none() {
@@ -1972,30 +2275,153 @@ fn execute_agent_turn(
         }
     };
     ctx.set_policies(tc.perm, tc.access);
+    let cp_dir = crate::data_dir(tc.cfg).join("checkpoints").join(tc.checkpoint_id);
+    let cp_store = Rc::new(tools::checkpoint::CheckpointStore::new(cp_dir));
+    cp_store.begin_turn();
+    ctx.checkpoint = Some(Rc::clone(&cp_store));
     for r in tc.attached_roots.iter().skip(1) {
         let _ = ctx.add_root(r);
     }
     let is_local = engine::is_local_kind(&runtime.kind);
+    let has_delegate = engine::has_distinct_delegate_role(
+        tc.cfg,
+        &runtime.provider_name,
+        &runtime.kind,
+        runtime.model.as_deref(),
+    );
+    let trace_cfg = agent::trace::TraceConfig::from_config(tc.cfg);
+    let (trace_rec, trace_meta) = if trace_cfg.enabled {
+        let run_id = session
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| tc.checkpoint_id.to_string());
+        let meta = agent::trace::TraceMeta {
+            provider: runtime.kind.clone(),
+            model: runtime.model.clone().unwrap_or_default(),
+            effort: Some(tc.effort.to_string()),
+            parent_run_id: None,
+        };
+        let mut trace_secrets = ctx.secret_vars.clone();
+        trace_secrets.extend(crate::custom_env_keys(tc.cfg));
+        match agent::trace::TraceRecorder::new(
+            &agent::trace::traces_dir(&crate::data_dir(tc.cfg)),
+            &run_id,
+            meta.clone(),
+            trace_cfg.redact,
+            trace_secrets,
+        ) {
+            Ok(rec) => {
+                let rc = Rc::new(rec);
+                let hook_rec = Rc::clone(&rc);
+                ctx.decision_hook = Some(Box::new(move |tool, _what, outcome| {
+                    hook_rec.push_decision(tool, outcome);
+                }));
+                (Some(rc), Some(meta))
+            }
+            Err(e) => {
+                println!("{}[warn]{} trace init failed: {}", p.error, p.reset, term_safe(&e));
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let on_delegate_fallback: Option<Box<dyn Fn(&str, &str, &str)>> = trace_rec.as_ref().map(|tr| {
+        let fb_rec = Rc::clone(tr);
+        let fb_p = p;
+        Box::new(move |from: &str, to: &str, reason: &str| {
+            fb_rec.record_fallback(from, to, reason);
+            eprintln!(
+                "  {}│{} {}[fallback]{} {} -> {} ({})",
+                fb_p.secondary,
+                fb_p.reset,
+                fb_p.muted,
+                fb_p.reset,
+                term_safe(from),
+                term_safe(to),
+                term_safe(reason)
+            );
+        }) as Box<dyn Fn(&str, &str, &str)>
+    });
     crate::wire_ctx_handlers(
         &mut ctx,
         tc.cfg,
         tc.mem_cfg,
         !is_local,
+        has_delegate,
         Some(Rc::clone(&tc.shared_local_engine)),
+        on_delegate_fallback,
+        tc.mcp_manager.cloned(),
     );
 
     let skills_cat = agent::skills::format_catalog(tc.discovered_skills, is_local);
-    let mut tool_list = agent::tool_specs(on_cfg(tc.cfg, "tools.extra"));
-    if is_local {
-        tool_list.retain(|t| t.name != "local_model");
-    }
+    let mut tool_list = crate::build_tool_specs(
+        tc.cfg,
+        &runtime.provider_name,
+        &runtime.kind,
+        runtime.model.as_deref(),
+    );
+    tool_list.extend(crate::mcp_tool_specs(tc.mcp_manager));
 
     let hist_before = history.len();
     let prompt_msg = Message::User(prompt_text.to_string());
     history.push(prompt_msg.clone());
 
+    let ws_exts_owned = crate::collect_workspace_exts(tc.canon_root);
+    let ws_exts: Vec<&str> = ws_exts_owned.iter().map(String::as_str).collect();
+    let tool_names: Vec<&str> = tool_list.iter().map(|t| t.name.as_str()).collect();
+    let ponytail_level = if agent::ponytail::is_deactivation_command(prompt_text) {
+        agent::ponytail::PonytailLevel::Off
+    } else if let Some(raw) = tc.cfg.get("ponytail.level") {
+        agent::ponytail::PonytailLevel::parse(raw).unwrap_or_else(|| agent::ponytail::resolve_default_level(tc.cfg))
+    } else {
+        agent::ponytail::resolve_default_level(tc.cfg)
+    };
+    let ponytail_view = match tc.cfg.get("ponytail.view").map(String::as_str) {
+        Some("review") => agent::ponytail::PonytailView::Review,
+        Some("audit") => agent::ponytail::PonytailView::Audit,
+        _ => agent::ponytail::PonytailView::Active,
+    };
+    let reuse_map = if matches!(ponytail_level, agent::ponytail::PonytailLevel::Off) {
+        String::new()
+    } else {
+        agent::ponytail::format_reuse_map(tc.canon_root, 2000)
+    };
+    let hw_profile = crate::hardware::load_cached_hardware();
+    let hw_env = hw_profile.as_ref().map(crate::hardware::format_prompt_envelope);
+    let hw_ctx = hw_profile.as_ref().zip(hw_env.as_deref()).map(|(p, env)| {
+        agent::prompts::HardwarePromptCtx {
+            tier: p.tier.to_prompt_tier(),
+            envelope: env,
+        }
+    });
+    let assembled = agent::prompts::assemble_with_ponytail_and_hw(
+        &agent::prompts::PromptContext {
+            provider_kind: &runtime.kind,
+            model: runtime.model.as_deref(),
+            runtime: if is_local {
+                agent::prompts::RuntimeProfile::Local
+            } else {
+                agent::prompts::RuntimeProfile::Cloud
+            },
+            user_prompt: prompt_text,
+            workspace_exts: &ws_exts,
+            tool_names: &tool_names,
+            allow_diffusion: tools::media::diffusion_enabled(tc.cfg),
+        },
+        tc.heart,
+        tc.mind_snap,
+        tc.docs,
+        tc.profile,
+        &skills_cat,
+        ponytail_level,
+        ponytail_view,
+        &reuse_map,
+        hw_ctx.as_ref(),
+    );
+
     let req = llm::ChatRequest {
-        system: agent::system_prompt_with_heart(tc.heart, tc.mind_snap, tc.docs, tc.profile, &skills_cat),
+        system: assembled.full_text,
         messages: history.clone(),
         tools: tool_list,
         max_tokens: tc.opts.max_tokens,
@@ -2049,10 +2475,60 @@ fn execute_agent_turn(
         agent::Event::ToolResult { .. } => {
             pending_skill_read = None;
         }
+        agent::Event::Fallback { from, to, reason } => {
+            eprintln!(
+                "  {}│{} {}[fallback]{} {} -> {} ({})",
+                p.secondary,
+                p.reset,
+                p.muted,
+                p.reset,
+                term_safe(from),
+                term_safe(to),
+                term_safe(reason)
+            );
+        }
+        agent::Event::Usage { input, output, cached_input, .. } => {
+            usage_tracker.record(*input, *output, *cached_input);
+        }
+        agent::Event::Verify { state, checks } => {
+            let passed = checks
+                .iter()
+                .filter(|c| !c.skipped && !c.timed_out && c.exit_code == Some(0))
+                .count();
+            let failed = checks
+                .iter()
+                .filter(|c| !c.skipped && (c.timed_out || c.exit_code != Some(0)))
+                .count();
+            let skipped = checks.iter().filter(|c| c.skipped).count();
+            let col = match state.as_str() {
+                "VERIFIED" => p.accent,
+                "FAILED" => p.error,
+                _ => p.secondary,
+            };
+            eprintln!(
+                "  {}│{} {}[verify]{} {} (pass={} fail={} skip={})",
+                p.secondary,
+                p.reset,
+                col,
+                p.reset,
+                term_safe(state),
+                passed,
+                failed,
+                skipped
+            );
+        }
         agent::Event::Final(_) => {}
     };
 
-    match agent::run(provider.as_ref(), &ctx, req, tc.opts.max_turns, &mut on_event, &mut save) {
+    let mut verify_cfg = agent::verify::VerifyConfig::from_config(tc.cfg);
+    verify_cfg.enabled |= tc.opts.verify;
+    let run_opts = agent::RunOptions {
+        verify: verify_cfg.enabled.then_some(verify_cfg),
+        interactive_verify_approve: true,
+        trace: trace_rec,
+        trace_meta,
+    };
+    match agent::run_with_options(provider.as_ref(), &ctx, req, tc.opts.max_turns, &run_opts, &mut on_event, &mut save) {
         Ok(reply) => {
             println!("\n{}{}{}\n", p.text, term_safe(&reply), p.reset);
             if *session_tool_calls >= *next_compact_hint_at {
@@ -2164,7 +2640,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
 
     let load_skills = |cfg: &BTreeMap<String, String>| -> Vec<agent::skills::SkillMeta> {
         if on_cfg(cfg, "agent.skills") {
-            agent::skills::discover(&canon_root, Some(&home::skills_dir()))
+            crate::discover_skills(&canon_root, cfg)
         } else {
             Vec::new()
         }
@@ -2210,12 +2686,22 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
     let mut scroll_guard = ScrollRegionGuard::enter(bottom_dock && setup::is_stdin_tty() && !p.reset.is_empty(), term_w, term_h, p);
 
     let shared_local_engine: Rc<RefCell<Option<engine::RunningEngine>>> = Rc::new(RefCell::new(None));
+    let mut mcp_secret_vars: Vec<String> = tools::SECRET_VARS.iter().map(|s| s.to_string()).collect();
+    mcp_secret_vars.extend(crate::custom_env_keys(&cfg));
+    let mut mcp_manager = match crate::init_mcp_manager(&cfg, &canon_root, &mcp_secret_vars) {
+        Ok(mgr) => mgr,
+        Err(e) => {
+            println!("{}[warn]{} mcp init failed: {}", p.error, p.reset, term_safe(&e));
+            None
+        }
+    };
     let mut sessions_dir = on_cfg(&cfg, "sessions.enabled").then(|| crate::data_dir(&cfg).join("sessions"));
     let mut session: Option<agent::session::Session> = None;
     let mut history: Vec<Message> = Vec::new();
     let mut prompt_history: Vec<String> = Vec::new();
     let mut session_tool_calls: usize = 0;
     let mut next_compact_hint_at: usize = 30;
+    let mut usage_tracker = UsageTracker::default();
     if let (Some(dir), Some(spec)) = (&sessions_dir, &opts.resume) {
         match agent::session::Session::open(dir, spec, &runtime.kind) {
             Ok((s, h)) => {
@@ -2226,6 +2712,10 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
             Err(e) => println!("{}[warn]{} {}", p.error, p.reset, term_safe(&e)),
         }
     }
+    let mut checkpoint_id = session
+        .as_ref()
+        .map(|s| s.id.clone())
+        .unwrap_or_else(agent::session::mint_id);
 
     let mut blink_star = false;
     loop {
@@ -2274,14 +2764,77 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                 "/new" | "/clear" => {
                     history.clear();
                     session = None;
+                    checkpoint_id = agent::session::mint_id();
                     session_tool_calls = 0;
                     next_compact_hint_at = 30;
+                    usage_tracker.reset();
                     println!("{}[session]{} started fresh session", p.muted, p.reset);
                 }
                 "/undo" => {
-                    let removed = undo_last_exchange(&mut history);
-                    session = None;
-                    println!("{}[undo]{} removed {} message(s) ({} remaining)", p.muted, p.reset, removed, history.len());
+                    let tokens: Vec<&str> = rest_all.split_whitespace().collect();
+                    if tokens.is_empty() {
+                        let removed = undo_last_exchange(&mut history);
+                        session = None;
+                        println!("{}[undo]{} removed {} message(s) ({} remaining)", p.muted, p.reset, removed, history.len());
+                    } else if tokens == ["--changes"] {
+                        let store = checkpoint_store_for(&cfg, &checkpoint_id);
+                        let (removed, restore_res) = undo_with_changes(&mut history, &mut session, &store);
+                        println!("{}[undo]{} removed {} message(s) ({} remaining)", p.muted, p.reset, removed, history.len());
+                        match restore_res {
+                            Ok(rep) => print_restore_report(&rep, p),
+                            Err(e) => println!("{}[undo]{} {}", p.muted, p.reset, term_safe(&e)),
+                        }
+                    } else {
+                        println!("{}usage: /undo [--changes]{}", p.muted, p.reset);
+                    }
+                }
+                "/checkpoints" => {
+                    let store = checkpoint_store_for(&cfg, &checkpoint_id);
+                    match store.list() {
+                        Ok(list) => {
+                            if list.is_empty() {
+                                println!("{}[checkpoints]{} none recorded for {}", p.muted, p.reset, checkpoint_id);
+                            } else {
+                                println!("{}Checkpoints ({}):{}", p.accent, checkpoint_id, p.reset);
+                                for item in &list {
+                                    let status = if item.restored { " [restored]" } else { "" };
+                                    let files_str = if item.files.is_empty() {
+                                        "(none)".to_string()
+                                    } else {
+                                        item.files.join(", ")
+                                    };
+                                    println!(
+                                        "  {}  turn {}  {}  {} entry(s){}  {}",
+                                        item.cp_id,
+                                        item.turn,
+                                        agent::session::utc(item.time),
+                                        item.entry_count,
+                                        status,
+                                        term_safe(&files_str)
+                                    );
+                                }
+                            }
+                            println!("{}note: shell edits are not tracked in v0.1{}", p.muted, p.reset);
+                        }
+                        Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
+                    }
+                }
+                "/restore" => match parse_restore_args(rest_all, &canon_root) {
+                    Ok((target, path_filter, force)) => {
+                        let store = checkpoint_store_for(&cfg, &checkpoint_id);
+                        match store.restore(&target, path_filter.as_deref(), force) {
+                            Ok(rep) => print_restore_report(&rep, p),
+                            Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
+                        }
+                    }
+                    Err(usage) => println!("{}{usage}{}", p.muted, p.reset),
+                },
+                "/diff" => {
+                    let store = checkpoint_store_for(&cfg, &checkpoint_id);
+                    match store.diff(arg1) {
+                        Ok(diff_text) => println!("{}{}{}", p.text, term_safe(&diff_text), p.reset),
+                        Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
+                    }
                 }
                 "/fork" => {
                     if let Some(ref dir) = sessions_dir {
@@ -2314,40 +2867,112 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         println!("{json}");
                     }
                 }
+                "/context" => {
+                    let is_local = engine::is_local_kind(&runtime.kind);
+                    let skills_cat = agent::skills::format_catalog(&discovered_skills, is_local);
+                    let mut tool_list = crate::build_tool_specs(
+                        &cfg,
+                        &runtime.provider_name,
+                        &runtime.kind,
+                        runtime.model.as_deref(),
+                    );
+                    tool_list.extend(crate::mcp_tool_specs(mcp_manager.as_ref()));
+                    let report = format_context_report(
+                        arg1,
+                        arg2,
+                        &canon_root,
+                        &mem_cfg,
+                        is_local,
+                        &heart,
+                        &mind_snap,
+                        &docs,
+                        &profile,
+                        &discovered_skills,
+                        &skills_cat,
+                        &tool_list,
+                        &history,
+                        &usage_tracker,
+                        opts.max_tokens,
+                    );
+                    println!("{}{}{}", p.text, term_safe(&report), p.reset);
+                }
                 "/compact" => {
                     if history.len() <= 2 {
                         println!("{}[compact]{} history already short ({} messages)", p.muted, p.reset, history.len());
-                    } else if let Some(ref provider) = runtime.provider {
-                        let split = safe_compact_split(&history, 2);
-                        if split == 0 {
-                            println!("{}[compact]{} nothing older to summarize cleanly yet", p.muted, p.reset);
-                        } else {
-                            let older = export_history_json(&history[..split]);
-                            let req = llm::ChatRequest {
-                                system: "Summarize the conversation below concisely for continuing work. Preserve file paths, decisions, and open tasks.".into(),
-                                messages: vec![Message::User(older)],
-                                tools: Vec::new(),
-                                max_tokens: 1024,
-                                effort: Some("fast".into()),
-                                thinking: false,
-                            };
-                            match provider.chat(&req) {
-                                Ok(resp) => {
-                                    apply_compaction(&mut history, split, &resp.text);
-                                    session = None;
-                                    println!("{}[compact]{} compressed earlier turns (kept {} messages)", p.accent, p.reset, history.len());
-                                }
-                                Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e.to_string())),
-                            }
-                        }
                     } else {
-                        let split = safe_compact_split(&history, 4);
-                        if split > 0 {
-                            let keep = history.split_off(split);
-                            history = keep;
-                            session = None;
+                        let split = safe_compact_split(&history, 2);
+                        let cloud_enabled = on_cfg(&cfg, "cloud.enabled");
+                        let has_valid_summarizer = llm::router::RouterConfig::from_config(&cfg)
+                            .roles
+                            .get("summarizer")
+                            .is_some_and(|t| engine::is_target_valid_and_allowed(&cfg, t, cloud_enabled));
+                        if has_valid_summarizer || runtime.provider.is_some() {
+                            if split == 0 {
+                                println!("{}[compact]{} nothing older to summarize cleanly yet", p.muted, p.reset);
+                            } else {
+                                let older = export_history_json(&history[..split]);
+                                let req = llm::ChatRequest {
+                                    system: "Summarize the conversation below concisely for continuing work. Preserve file paths, decisions, and open tasks.".into(),
+                                    messages: vec![Message::User(older)],
+                                    tools: Vec::new(),
+                                    max_tokens: 1024,
+                                    effort: Some("fast".into()),
+                                    thinking: false,
+                                };
+                                let mut on_fb = |from: &str, to: &str, reason: &str| {
+                                    eprintln!(
+                                        "  {}│{} {}[fallback]{} {} -> {} ({})",
+                                        p.secondary,
+                                        p.reset,
+                                        p.muted,
+                                        p.reset,
+                                        term_safe(from),
+                                        term_safe(to),
+                                        term_safe(reason)
+                                    );
+                                };
+                                if let Some(res) = engine::compact_with_summarizer_role(
+                                    &cfg,
+                                    &canon_root,
+                                    cloud_enabled,
+                                    &shared_local_engine,
+                                    &req,
+                                    &mut on_fb,
+                                ) {
+                                    match res {
+                                        Ok((resp, used)) => {
+                                            apply_compaction(&mut history, split, &resp.text);
+                                            session = None;
+                                            println!(
+                                                "{}[compact]{} compressed earlier turns via {} (kept {} messages)",
+                                                p.accent,
+                                                p.reset,
+                                                term_safe(&used.label()),
+                                                history.len()
+                                            );
+                                        }
+                                        Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
+                                    }
+                                } else if let Some(ref provider) = runtime.provider {
+                                    match provider.chat(&req) {
+                                        Ok(resp) => {
+                                            apply_compaction(&mut history, split, &resp.text);
+                                            session = None;
+                                            println!("{}[compact]{} compressed earlier turns (kept {} messages)", p.accent, p.reset, history.len());
+                                        }
+                                        Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e.to_string())),
+                                    }
+                                }
+                            }
+                        } else {
+                            let split = safe_compact_split(&history, 4);
+                            if split > 0 {
+                                let keep = history.split_off(split);
+                                history = keep;
+                                session = None;
+                            }
+                            println!("{}[compact]{} trimmed to last {} messages (offline)", p.muted, p.reset, history.len());
                         }
-                        println!("{}[compact]{} trimmed to last {} messages (offline)", p.muted, p.reset, history.len());
                     }
                 }
                 "/btw" => {
@@ -2372,6 +2997,23 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         println!("{}[error]{} {}", p.error, p.reset, term_safe(runtime.ready_err.as_deref().unwrap_or("provider unavailable")));
                     }
                 }
+                "/wire" => match arg1 {
+                    Some("on") | Some("enable") => {
+                        cfg.insert("wire.enabled".into(), "true".into());
+                        let _ = home::write_config(&cfg);
+                        println!("{}[wire]{} enabled (active when [cloud] enabled != false)", p.accent, p.reset);
+                    }
+                    Some("off") | Some("disable") => {
+                        cfg.insert("wire.enabled".into(), "false".into());
+                        let _ = home::write_config(&cfg);
+                        println!("{}[wire]{} disabled", p.muted, p.reset);
+                    }
+                    _ => {
+                        let on = tools::wire::wire_enabled(&cfg);
+                        let mode = tools::wire::wire_mode(&cfg);
+                        println!("{}[wire]{} enabled={on} mode={mode} (/wire on|off)", p.accent, p.reset);
+                    }
+                },
                 "/theme" => match arg1 {
                     Some(name) => match ThemeKind::from_name(name) {
                         Some(t) => {
@@ -2706,6 +3348,16 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                     profile = agent::user_profile(&canon_root, Some(&home::prdt_home()));
                     discovered_skills = load_skills(&cfg);
                     sessions_dir = on_cfg(&cfg, "sessions.enabled").then(|| crate::data_dir(&cfg).join("sessions"));
+                    drop(mcp_manager);
+                    let mut mcp_secret_vars: Vec<String> = tools::SECRET_VARS.iter().map(|s| s.to_string()).collect();
+                    mcp_secret_vars.extend(crate::custom_env_keys(&cfg));
+                    mcp_manager = match crate::init_mcp_manager(&cfg, &canon_root, &mcp_secret_vars) {
+                        Ok(mgr) => mgr,
+                        Err(e) => {
+                            println!("{}[warn]{} mcp reload failed: {}", p.error, p.reset, term_safe(&e));
+                            None
+                        }
+                    };
                     let (ep, eff, th) = refresh_effort_state(&runtime, &cfg, &model_cache, &active_effort);
                     effort_profile = ep;
                     active_effort = eff;
@@ -2762,9 +3414,11 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         thinking_on,
                         attached_roots: &attached_roots,
                         sessions_dir: sessions_dir.as_ref(),
+                        checkpoint_id: &checkpoint_id,
+                        mcp_manager: mcp_manager.as_ref(),
                         palette: p,
                     };
-                    execute_agent_turn(&review_prompt, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at);
+                    execute_agent_turn(&review_prompt, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
                     if cfg!(not(windows)) {
                         gem_pos = None;
                     }
@@ -2789,9 +3443,11 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         thinking_on,
                         attached_roots: &attached_roots,
                         sessions_dir: sessions_dir.as_ref(),
+                        checkpoint_id: &checkpoint_id,
+                        mcp_manager: mcp_manager.as_ref(),
                         palette: p,
                     };
-                    execute_agent_turn(&lp, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at);
+                    execute_agent_turn(&lp, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
                     discovered_skills = load_skills(&cfg);
                     if cfg!(not(windows)) {
                         gem_pos = None;
@@ -2817,9 +3473,11 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         thinking_on,
                         attached_roots: &attached_roots,
                         sessions_dir: sessions_dir.as_ref(),
+                        checkpoint_id: &checkpoint_id,
+                        mcp_manager: mcp_manager.as_ref(),
                         palette: p,
                     };
-                    execute_agent_turn(&rp, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at);
+                    execute_agent_turn(&rp, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
                     mind_snap = agent::learning::PersonaStore::from_prdt_home(&home::prdt_home()).load_mind_snapshot();
                     discovered_skills = load_skills(&cfg);
                     if cfg!(not(windows)) {
@@ -2847,9 +3505,11 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         thinking_on,
                         attached_roots: &attached_roots,
                         sessions_dir: sessions_dir.as_ref(),
+                        checkpoint_id: &checkpoint_id,
+                        mcp_manager: mcp_manager.as_ref(),
                         palette: p,
                     };
-                    execute_agent_turn(&ep, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at);
+                    execute_agent_turn(&ep, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
                     discovered_skills = load_skills(&cfg);
                     if cfg!(not(windows)) {
                         gem_pos = None;
@@ -2904,6 +3564,55 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                     Ok(txt) => println!("{txt}"),
                     Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
                 },
+                "/ponytail" => match arg1.map(|s| s.to_ascii_lowercase()).as_deref() {
+                    None | Some("status") => {
+                        let lvl = cfg
+                            .get("ponytail.level")
+                            .and_then(|s| agent::ponytail::PonytailLevel::parse(s))
+                            .unwrap_or_else(|| agent::ponytail::resolve_default_level(&cfg));
+                        let view = cfg.get("ponytail.view").map(String::as_str).unwrap_or("active");
+                        println!("{}[ponytail]{} level={} view={}", p.accent, p.reset, lvl.as_str(), view);
+                    }
+                    Some("review") => {
+                        cfg.insert("ponytail.view".into(), "review".into());
+                        println!("{}[ponytail]{} view=review (read-only checklist active)", p.accent, p.reset);
+                    }
+                    Some("audit") => {
+                        cfg.insert("ponytail.view".into(), "audit".into());
+                        println!("{}[ponytail]{} view=audit (repo audit checklist active)", p.accent, p.reset);
+                    }
+                    Some(raw) => match agent::ponytail::PonytailLevel::parse(raw) {
+                        Some(lvl) => {
+                            cfg.insert("ponytail.level".into(), lvl.as_str().into());
+                            cfg.insert("ponytail.view".into(), "active".into());
+                            println!("{}[ponytail]{} level={} view=active", p.accent, p.reset, lvl.as_str());
+                        }
+                        None => println!("{}usage: /ponytail [off|lite|full|ultra|review|audit]{}", p.muted, p.reset),
+                    },
+                },
+                "/debt" => {
+                    let markers = tools::debt::scan_debt(&canon_root);
+                    println!("{}{}{}", p.text, term_safe(&tools::debt::format_debt_report(&markers)), p.reset);
+                }
+                "/projects" => {
+                    let ptxt = crate::data_dir(&cfg).join("projects.txt");
+                    let prune = arg1 == Some("prune");
+                    match crate::projects_list_and_prune(&ptxt, prune) {
+                        Ok((rows, removed)) if prune => {
+                            println!("{}[projects]{} pruned {removed} missing project(s); {} remaining", p.accent, p.reset, rows.len());
+                        }
+                        Ok((rows, _)) if rows.is_empty() => {
+                            println!("{}no registered projects yet{}", p.muted, p.reset);
+                        }
+                        Ok((rows, _)) => {
+                            for (id, path_str) in rows {
+                                let state = if Path::new(&path_str).exists() { "ok" } else { "missing" };
+                                println!("  {id} [{state}] {}", term_safe(&path_str));
+                            }
+                        }
+                        Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
+                    }
+                }
                 _ => println!("{}unknown command '{cmd}' (try /help){}", p.error, p.reset),
             }
             continue;
@@ -2945,9 +3654,11 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
             thinking_on,
             attached_roots: &attached_roots,
             sessions_dir: sessions_dir.as_ref(),
+            checkpoint_id: &checkpoint_id,
+            mcp_manager: mcp_manager.as_ref(),
             palette: p,
         };
-        execute_agent_turn(&input, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at);
+        execute_agent_turn(&input, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
         if cfg!(not(windows)) {
             gem_pos = None;
         }
@@ -3100,5 +3811,74 @@ mod tests {
         assert!(matches!(&c[0], Message::User(s) if s.contains("summary of first turn")));
         assert!(matches!(&c[1], Message::Assistant { .. }), "compaction must insert Assistant ack before User tail");
         assert!(matches!(&c[2], Message::User(s) if s == "second question"));
+    }
+
+    #[test]
+    fn checkpoint_slash_commands_and_undo_with_changes() {
+        assert!(filter_commands("/ch").iter().any(|c| c.name == "/checkpoints"));
+        assert!(filter_commands("/res").iter().any(|c| c.name == "/restore"));
+        assert!(filter_commands("/di").iter().any(|c| c.name == "/diff"));
+
+        let base = tools::test_scratch_dir("tui-cp-cmd");
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("note.txt"), "before\n").unwrap();
+
+        let (t1, p1, f1) = parse_restore_args("last", &ws).unwrap();
+        assert_eq!(t1, "last");
+        assert!(p1.is_none());
+        assert!(!f1);
+
+        let (t2, p2, f2) = parse_restore_args("cp-0001 note.txt --force", &ws).unwrap();
+        assert_eq!(t2, "cp-0001");
+        assert!(p2.unwrap().ends_with("note.txt"));
+        assert!(f2);
+
+        let store = tools::checkpoint::CheckpointStore::new(base.join("cp"));
+        let mut ctx = tools::Ctx::new(&ws, tools::Mode::WorkspaceWrite, base.join("scratch"), Box::new(|_| true)).unwrap();
+        let rc_store = Rc::new(store);
+        ctx.checkpoint = Some(Rc::clone(&rc_store));
+        rc_store.begin_turn();
+        tools::run(&ctx, "edit", &pjson::parse(r#"{"path":"note.txt","old_text":"before","new_text":"after"}"#).unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(ws.join("note.txt")).unwrap(), "after\n");
+
+        // /undo --changes with empty history still restores latest checkpoint
+        let mut h = Vec::new();
+        let mut s = None;
+        let (removed, rep) = undo_with_changes(&mut h, &mut s, &rc_store);
+        assert_eq!(removed, 0);
+        assert_eq!(rep.unwrap().cp_id, "cp-0001");
+        assert_eq!(fs::read_to_string(ws.join("note.txt")).unwrap(), "before\n");
+    }
+
+    #[test]
+    fn context_command_reports_estimated_sections_and_exact_usage() {
+        assert!(filter_commands("/con").iter().any(|c| c.name == "/context"));
+        let base = tools::test_scratch_dir("tui-context-cmd");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let mut tracker = UsageTracker::default();
+        tracker.record(512, 64, Some(128));
+        let rep = format_context_report(
+            None,
+            None,
+            &base,
+            &pmem::MemoryConfig::default(),
+            true,
+            "Heart",
+            "Mind",
+            "Docs",
+            "Profile",
+            &[],
+            "- s: d",
+            &agent::tool_specs(false),
+            &[Message::User("hi".into())],
+            &tracker,
+            4096,
+        );
+        assert!(rep.contains("est. (bytes/3.8)"), "{rep}");
+        assert!(rep.contains("tools_schema"), "{rep}");
+        assert!(rep.contains("exact usage (last turn): input=512, output=64, cached=128"), "{rep}");
     }
 }

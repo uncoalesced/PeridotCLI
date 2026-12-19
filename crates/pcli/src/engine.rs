@@ -21,16 +21,87 @@ impl Drop for RunningEngine {
     }
 }
 
+/// Named local engine pool entry parsed from `[engine.instances.<name>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInstanceSpec {
+    pub name: String,
+    pub base_url: String,
+    pub model: Option<String>,
+    pub parallel_slots: usize,
+    pub device: Option<String>,
+}
+
+/// Resolve parallel slots for `llama-server`: explicit `[engine] parallel_slots` > cached hardware recommendation > 1.
+pub fn resolve_parallel_slots(cfg: &BTreeMap<String, String>) -> usize {
+    if let Some(raw) = cfg.get("engine.parallel_slots").map(String::as_str) {
+        let t = raw.trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
+            if let Ok(n) = t.parse::<usize>() {
+                return n.max(1);
+            }
+        }
+    }
+    crate::hardware::load_cached_hardware()
+        .map(|h| h.recommended_local_slots)
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Parse `[engine.instances.<id>]` entries for multi-instance local pools (e.g., parallel Qwen 4 instances).
+pub fn parse_local_instances(cfg: &BTreeMap<String, String>) -> Vec<LocalInstanceSpec> {
+    let mut grouped: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (k, v) in cfg {
+        let Some(rest) = k.strip_prefix("engine.instances.") else { continue };
+        let Some((name, field)) = rest.split_once('.') else { continue };
+        grouped
+            .entry(name.to_string())
+            .or_default()
+            .insert(field.to_string(), v.to_string());
+    }
+    let mut out = Vec::new();
+    for (name, fields) in grouped {
+        let base_url = fields
+            .get("base_url")
+            .cloned()
+            .or_else(|| fields.get("port").map(|p| format!("http://127.0.0.1:{}", p.trim())))
+            .unwrap_or_else(|| llm::defaults::LOCAL_URL.to_string());
+        let parallel_slots = fields
+            .get("parallel_slots")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        out.push(LocalInstanceSpec {
+            name,
+            base_url,
+            model: fields.get("model").cloned(),
+            parallel_slots,
+            device: fields.get("device").cloned(),
+        });
+    }
+    out
+}
+
 pub fn is_local_kind(kind: &str) -> bool {
     matches!(kind, "llama-server" | "strata-poly")
 }
 
+/// Resolve the active local engine kind from `[engine] kind`, `[defaults] provider`,
+/// or a named `[providers.<name>]` entry, falling back to `"llama-server"`.
 pub fn resolve_local_engine_kind(cfg: &BTreeMap<String, String>) -> String {
-    if let Some(k) = cfg.get("engine.kind").map(|s| s.trim()).filter(|k| is_local_kind(k)) {
+    if let Some(k) = cfg.get("engine.kind").map(|s| s.trim()).filter(|s| is_local_kind(s)) {
         return k.to_string();
     }
-    if let Some(k) = cfg.get("defaults.provider").map(|s| s.trim()).filter(|k| is_local_kind(k)) {
-        return k.to_string();
+    if let Some(def) = cfg.get("defaults.provider").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if is_local_kind(def) {
+            return def.to_string();
+        }
+        if let Some(pk) = cfg
+            .get(&format!("providers.{def}.kind"))
+            .map(|s| s.trim())
+            .filter(|s| is_local_kind(s))
+        {
+            return pk.to_string();
+        }
     }
     "llama-server".to_string()
 }
@@ -169,9 +240,10 @@ pub fn ensure_local_engine(
         .get("engine.ngl")
         .map(String::as_str)
         .unwrap_or("99");
+    let slots = resolve_parallel_slots(cfg);
 
     status_cb(&format!(
-        "Loading {model_name} into VRAM and starting llama-server on {base_url}..."
+        "Loading {model_name} into VRAM and starting llama-server on {base_url} (slots={slots})..."
     ));
 
     let log_path = server_log_path(cfg);
@@ -185,10 +257,13 @@ pub fn ensure_local_engine(
     cmd.arg("-m")
         .arg(&model)
         .args(["--host", "127.0.0.1", "--port", &u.port.to_string()])
-        .args(["-ngl", ngl, "--ctx-size", ctx_size, "--jinja"])
+        .args(["-ngl", ngl, "--ctx-size", ctx_size, "-np", &slots.to_string(), "--jinja"])
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_log))
         .stderr(Stdio::from(err_log));
+    if let Some(dev) = cfg.get("engine.device").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        cmd.args(["--device", dev]);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -231,6 +306,7 @@ pub fn build_local_model_handler(
     workspace_root: PathBuf,
     engine_holder: std::rc::Rc<RefCell<Option<RunningEngine>>>,
 ) -> Box<dyn Fn(&str, Option<&str>) -> Result<String, String>> {
+    let local_kind = resolve_local_engine_kind(&cfg);
     let local_url = cfg
         .get("engine.base_url")
         .cloned()
@@ -265,6 +341,241 @@ pub fn build_local_model_handler(
     })
 }
 
+fn resolve_target_spec(
+    cfg: &BTreeMap<String, String>,
+    target: &llm::router::ModelTarget,
+) -> (String, Option<String>, Option<String>, Option<String>) {
+    if target.provider.eq_ignore_ascii_case("local") {
+        let kind = resolve_local_engine_kind(cfg);
+        let model = target
+            .model
+            .clone()
+            .or_else(|| {
+                cfg.get("engine.model")
+                    .and_then(|p| Path::new(p).file_stem().and_then(|s| s.to_str()).map(str::to_string))
+            })
+            .or_else(|| Some("local".to_string()));
+        let base_url = cfg
+            .get("engine.base_url")
+            .cloned()
+            .or_else(|| Some(llm::defaults::LOCAL_URL.to_string()));
+        return (kind, model, base_url, None);
+    }
+
+    let named = |k: &str| cfg.get(&format!("providers.{}.{k}", target.provider));
+    let (kind, env_key) = match named("kind") {
+        Some(k) => (k.clone(), named("env_key").cloned()),
+        None => (target.provider.clone(), None),
+    };
+    let mut model = target.model.clone().or_else(|| named("model").cloned());
+    let mut base_url = named("base_url").cloned();
+    if is_local_kind(&kind) {
+        if model.is_none() {
+            model = cfg
+                .get("engine.model")
+                .and_then(|p| Path::new(p).file_stem().and_then(|s| s.to_str()).map(str::to_string))
+                .or_else(|| Some("local".to_string()));
+        }
+        if base_url.is_none() {
+            base_url = cfg
+                .get("engine.base_url")
+                .cloned()
+                .or_else(|| Some(llm::defaults::LOCAL_URL.to_string()));
+        }
+    }
+    (kind, model, base_url, env_key)
+}
+
+pub fn build_provider_for_target(
+    cfg: &BTreeMap<String, String>,
+    workspace_root: &Path,
+    cloud_enabled: bool,
+    engine_holder: &std::rc::Rc<RefCell<Option<RunningEngine>>>,
+    target: &llm::router::ModelTarget,
+) -> Result<Box<dyn llm::Provider>, llm::LlmError> {
+    let (kind, model, base_url, env_key) = resolve_target_spec(cfg, target);
+    if is_local_kind(&kind) {
+        let local_url = base_url.as_deref().unwrap_or(llm::defaults::LOCAL_URL);
+        if engine_holder.borrow().is_none() {
+            let eng = ensure_local_engine(local_url, cfg, workspace_root, &mut |msg| {
+                eprintln!("[delegate] {msg}");
+            })
+            .map_err(|e| llm::LlmError::new(e, None))?;
+            *engine_holder.borrow_mut() = Some(eng);
+        }
+        return llm::provider(&kind, model.as_deref(), Some(local_url), false, None);
+    }
+    llm::provider(
+        &kind,
+        model.as_deref(),
+        base_url.as_deref(),
+        cloud_enabled,
+        env_key.as_deref(),
+    )
+}
+
+fn target_matches_active(
+    target: &llm::router::ModelTarget,
+    active_name: &str,
+    active_kind: &str,
+    active_model: Option<&str>,
+    cfg: &BTreeMap<String, String>,
+) -> bool {
+    let target_prov = if target.provider.eq_ignore_ascii_case("local") {
+        resolve_local_engine_kind(cfg)
+    } else {
+        target.provider.clone()
+    };
+    let prov_same = target_prov.eq_ignore_ascii_case(active_name)
+        || target_prov.eq_ignore_ascii_case(active_kind);
+    if !prov_same {
+        return false;
+    }
+    match (target.model.as_deref(), active_model) {
+        (None, _) => true,
+        (Some(tm), Some(am)) => tm == am,
+        (Some(tm), None) => {
+            let def_m = match active_kind {
+                "anthropic" => Some(llm::defaults::ANTHROPIC_MODEL),
+                "openai" => Some(llm::defaults::OPENAI_MODEL),
+                "gemini" => Some(llm::defaults::GEMINI_MODEL),
+                "nim" => Some(llm::defaults::NIM_MODEL),
+                _ => None,
+            };
+            def_m == Some(tm)
+        }
+    }
+}
+
+/// True when at least one configured `[models.roles]` entry differs from the active `(provider, model)`.
+pub fn has_distinct_delegate_role(
+    cfg: &BTreeMap<String, String>,
+    active_name: &str,
+    active_kind: &str,
+    active_model: Option<&str>,
+) -> bool {
+    llm::router::RouterConfig::from_config(cfg)
+        .roles
+        .values()
+        .any(|t| !target_matches_active(t, active_name, active_kind, active_model, cfg))
+}
+
+/// Build a role-routed `delegate(role, prompt, system?)` handler backed by `llm::router`.
+pub fn build_delegate_handler(
+    cfg: BTreeMap<String, String>,
+    workspace_root: PathBuf,
+    cloud_enabled: bool,
+    engine_holder: std::rc::Rc<RefCell<Option<RunningEngine>>>,
+    on_fallback: Option<Box<dyn Fn(&str, &str, &str)>>,
+) -> Box<dyn Fn(&str, &str, Option<&str>) -> Result<String, String>> {
+    Box::new(move |role: &str, prompt: &str, system: Option<&str>| {
+        let router_cfg = llm::router::RouterConfig::from_config(&cfg);
+        let role_l = role.trim().to_ascii_lowercase();
+        let mut candidates = router_cfg.candidates_for(&role_l);
+        if role_l == "local" && !router_cfg.has_role("local") {
+            let local_target = llm::router::ModelTarget {
+                provider: "local".into(),
+                model: None,
+            };
+            if !candidates.contains(&local_target) {
+                candidates.insert(0, local_target);
+            }
+        }
+        if candidates.is_empty() {
+            return Err(format!("unknown or unconfigured delegate role '{}'", role.trim()));
+        }
+
+        let is_fast_role = matches!(role_l.as_str(), "local" | "summarizer");
+        let req = llm::ChatRequest {
+            system: system
+                .unwrap_or("You are a delegated specialist model. Answer concisely and accurately.")
+                .to_string(),
+            messages: vec![llm::Message::User(prompt.to_string())],
+            tools: Vec::new(),
+            max_tokens: if is_fast_role { 2048 } else { 4096 },
+            effort: Some(if is_fast_role { "fast" } else { "medium" }.into()),
+            thinking: false,
+        };
+
+        let mut notify = |from: &str, to: &str, reason: &str| {
+            if let Some(ref cb) = on_fallback {
+                cb(from, to, reason);
+            } else {
+                eprintln!(
+                    "[fallback] {} -> {} ({})",
+                    pmem::format::term_safe(from),
+                    pmem::format::term_safe(to),
+                    pmem::format::term_safe(reason)
+                );
+            }
+        };
+
+        let (resp, _used) = llm::router::route_chat_with(
+            &candidates,
+            &req,
+            |target| build_provider_for_target(&cfg, &workspace_root, cloud_enabled, &engine_holder, target),
+            &mut notify,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(resp.text)
+    })
+}
+
+/// Check if a target is syntactically valid, references a known provider kind, and is allowed by `cloud_enabled`.
+pub fn is_target_valid_and_allowed(
+    cfg: &BTreeMap<String, String>,
+    target: &llm::router::ModelTarget,
+    cloud_enabled: bool,
+) -> bool {
+    let (kind, model, base_url, env_key) = resolve_target_spec(cfg, target);
+    if is_local_kind(&kind) {
+        let url = base_url.as_deref().unwrap_or(llm::defaults::LOCAL_URL);
+        return llm::http::check_local_url(url).is_ok();
+    }
+    llm::provider(
+        &kind,
+        model.as_deref(),
+        base_url.as_deref(),
+        cloud_enabled,
+        env_key.as_deref(),
+    )
+    .is_ok()
+}
+
+/// Route `/compact` summarization through `models.roles.summarizer` (plus `models.fallback.summarizer`)
+/// when configured and valid/allowed by `cloud.enabled`. Returns `None` if not configured or disallowed.
+pub fn compact_with_summarizer_role(
+    cfg: &BTreeMap<String, String>,
+    workspace_root: &Path,
+    cloud_enabled: bool,
+    engine_holder: &std::rc::Rc<RefCell<Option<RunningEngine>>>,
+    req: &llm::ChatRequest,
+    on_fallback: &mut dyn FnMut(&str, &str, &str),
+) -> Option<Result<(llm::ChatResponse, llm::router::ModelTarget), String>> {
+    let router_cfg = llm::router::RouterConfig::from_config(cfg);
+    let primary = router_cfg.roles.get("summarizer")?;
+    if !is_target_valid_and_allowed(cfg, primary, cloud_enabled) {
+        return None;
+    }
+    let candidates: Vec<llm::router::ModelTarget> = router_cfg
+        .candidates_for("summarizer")
+        .into_iter()
+        .filter(|t| is_target_valid_and_allowed(cfg, t, cloud_enabled))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(
+        llm::router::route_chat_with(
+            &candidates,
+            req,
+            |target| build_provider_for_target(cfg, workspace_root, cloud_enabled, engine_holder, target),
+            on_fallback,
+        )
+        .map_err(|e| e.to_string()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,12 +603,51 @@ mod tests {
         let _ = fs::remove_dir_all(&scratch);
     }
 
-    #[test]
-    fn resolves_configured_local_engine_kind() {
-        let empty = BTreeMap::new();
-        assert_eq!(resolve_local_engine_kind(&empty), "llama-server");
+    fn serve_http_once(status: u16, reply: &str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let reply = reply.to_string();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let (head, body_start) = loop {
+                let n = s.read(&mut tmp).unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break (String::from_utf8_lossy(&buf[..i]).into_owned(), i + 4);
+                }
+                assert!(n > 0);
+            };
+            let len: usize = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < body_start + len {
+                let n = s.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = String::from_utf8_lossy(&buf[body_start..body_start + len]).into_owned();
+            let resp = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            body
+        });
+        (url, h)
+    }
 
+    #[test]
+    fn resolve_local_engine_kind_and_distinct_roles() {
         let mut cfg = BTreeMap::new();
+        assert_eq!(resolve_local_engine_kind(&cfg), "llama-server");
+
         cfg.insert("defaults.provider".into(), "strata-poly".into());
         assert_eq!(resolve_local_engine_kind(&cfg), "strata-poly");
 
@@ -306,5 +656,90 @@ mod tests {
 
         cfg.insert("engine.kind".into(), "strata-poly".into());
         assert_eq!(resolve_local_engine_kind(&cfg), "strata-poly");
+
+        let mut role_cfg = BTreeMap::new();
+        role_cfg.insert("models.roles.coder".into(), "anthropic:claude-opus-5-5".into());
+        assert!(!has_distinct_delegate_role(&role_cfg, "anthropic", "anthropic", None));
+        assert!(!has_distinct_delegate_role(
+            &role_cfg,
+            "anthropic",
+            "anthropic",
+            Some("claude-opus-5-5")
+        ));
+        assert!(has_distinct_delegate_role(
+            &role_cfg,
+            "anthropic",
+            "anthropic",
+            Some("claude-sonnet-5-5")
+        ));
+        assert!(has_distinct_delegate_role(&role_cfg, "llama-server", "llama-server", None));
+    }
+
+    #[test]
+    fn delegate_handler_and_summarizer_route_with_fallback() {
+        let _guard = crate::home::env_lock();
+        let prev = std::env::var("PCLI_ROUTER_TEST_KEY").ok();
+        std::env::set_var("PCLI_ROUTER_TEST_KEY", "sk-router-test-1234");
+
+        let (url_a, h_a) = serve_http_once(500, r#"{"error":{"message":"upstream busy"}}"#);
+        let (url_b, h_b) = serve_http_once(
+            200,
+            r#"{"choices":[{"message":{"content":"summarized ok"},"finish_reason":"stop"}]}"#,
+        );
+
+        let mut cfg = BTreeMap::new();
+        cfg.insert("providers.mock_a.kind".into(), "openai".into());
+        cfg.insert("providers.mock_a.base_url".into(), url_a);
+        cfg.insert("providers.mock_a.env_key".into(), "PCLI_ROUTER_TEST_KEY".into());
+        cfg.insert("providers.mock_a.model".into(), "gpt-5".into());
+
+        cfg.insert("providers.mock_b.kind".into(), "openai".into());
+        cfg.insert("providers.mock_b.base_url".into(), url_b);
+        cfg.insert("providers.mock_b.env_key".into(), "PCLI_ROUTER_TEST_KEY".into());
+        cfg.insert("providers.mock_b.model".into(), "o4-mini".into());
+
+        cfg.insert("models.roles.summarizer".into(), "mock_a".into());
+        cfg.insert("models.fallback.summarizer".into(), "mock_b".into());
+
+        let holder = std::rc::Rc::new(RefCell::new(None));
+        let ws = tools::test_scratch_dir("pcli_delegate_router");
+        let _ = fs::create_dir_all(&ws);
+
+        // Cloud disabled -> summarizer is not allowed -> compact_with_summarizer_role returns None
+        let req = llm::ChatRequest {
+            system: "sys".into(),
+            messages: vec![llm::Message::User("compact this".into())],
+            tools: Vec::new(),
+            max_tokens: 256,
+            effort: Some("fast".into()),
+            thinking: false,
+        };
+        assert!(compact_with_summarizer_role(&cfg, &ws, false, &holder, &req, &mut |_, _, _| {}).is_none());
+
+        // Cloud enabled -> delegate routes through mock_a (500) -> falls back to mock_b (200)
+        let fb_events = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let fb_ref = std::rc::Rc::clone(&fb_events);
+        let handler = build_delegate_handler(
+            cfg.clone(),
+            ws.clone(),
+            true,
+            std::rc::Rc::clone(&holder),
+            Some(Box::new(move |from, to, reason| {
+                fb_ref.borrow_mut().push((from.to_string(), to.to_string(), reason.to_string()));
+            })),
+        );
+        let out = handler("summarizer", "hello", None).unwrap();
+        assert_eq!(out, "summarized ok");
+        let _ = h_a.join().unwrap();
+        let _ = h_b.join().unwrap();
+        assert_eq!(fb_events.borrow().len(), 1);
+        assert_eq!(fb_events.borrow()[0].0, "mock_a");
+        assert_eq!(fb_events.borrow()[0].1, "mock_b");
+
+        match prev {
+            Some(v) => std::env::set_var("PCLI_ROUTER_TEST_KEY", v),
+            None => std::env::remove_var("PCLI_ROUTER_TEST_KEY"),
+        }
+        let _ = fs::remove_dir_all(&ws);
     }
 }

@@ -11,6 +11,7 @@ pub mod gemini;
 pub mod http;
 pub mod models;
 pub mod openai;
+pub mod router;
 
 use pjson::Value;
 use std::fmt;
@@ -81,12 +82,39 @@ pub struct ChatRequest {
     pub thinking: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cached_input: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatResponse {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub stop: Stop,
     pub raw: Option<Value>,
+    pub usage: Option<Usage>,
+}
+
+pub(crate) fn opt_u64(v: Option<&Value>) -> Option<u64> {
+    v.and_then(|x| x.as_int()).and_then(|n| u64::try_from(n).ok())
+}
+
+pub(crate) fn build_usage(
+    input: Option<u64>,
+    output: Option<u64>,
+    cached_input: Option<u64>,
+) -> Option<Usage> {
+    if input.is_none() && output.is_none() {
+        return None;
+    }
+    Some(Usage {
+        input: input.unwrap_or(0),
+        output: output.unwrap_or(0),
+        cached_input,
+    })
 }
 
 impl ChatResponse {
@@ -139,6 +167,18 @@ impl Message {
                     .collect::<Result<_, String>>()?,
             )),
             other => Err(format!("unknown message type {other:?}")),
+        }
+    }
+}
+
+/// Clear provider-specific raw blocks when switching between providers so Anthropic/Gemini never collide.
+pub fn sanitize_history_on_provider_switch(history: &mut [Message], old_kind: &str, new_kind: &str) {
+    if old_kind == new_kind {
+        return;
+    }
+    for m in history.iter_mut() {
+        if let Message::Assistant { raw, .. } = m {
+            *raw = None;
         }
     }
 }
@@ -282,8 +322,9 @@ pub(crate) fn parse_body(provider: &str, body: &str, secret: Option<&str>) -> Re
 }
 
 /// Model ids are put in URLs (Gemini) and request bodies: keep them to a safe alphabet.
+/// Permits Hugging Face / Hugging Bay / abliterated / quantized tags including `@`.
 pub(crate) fn check_model(model: &str) -> Result<(), LlmError> {
-    if !model.is_empty() && model.chars().all(|c| c.is_ascii_alphanumeric() || "._-:/".contains(c)) && !model.contains("..") {
+    if !model.is_empty() && model.chars().all(|c| c.is_ascii_alphanumeric() || "._-:/@".contains(c)) && !model.contains("..") {
         Ok(())
     } else {
         Err(LlmError::new(format!("invalid model id '{model}'"), None))
