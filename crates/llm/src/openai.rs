@@ -1,7 +1,7 @@
 //! OpenAI Chat Completions. Used for local llama-server / strata-poly (loopback, no key)
 //! and for OpenAI cloud (curl, `Authorization: Bearer`).
 
-use crate::{api_error, check_model, http, parse_body, ChatRequest, ChatResponse, LlmError, Message, Provider, Stop, ToolCall};
+use crate::{api_error, build_usage, check_model, http, opt_u64, parse_body, ChatRequest, ChatResponse, LlmError, Message, Provider, Stop, ToolCall};
 use pjson::{obj, Value};
 
 pub struct OpenAi {
@@ -119,10 +119,25 @@ pub fn build_body(req: &ChatRequest, model: &str, cloud: bool) -> Value {
     body
 }
 
+/// Optional pure-std Harmony multi-channel framing stripper for local `gpt-oss` weights.
+/// Extracts the `<|channel|>final<|message|>...` body when Harmony channel tokens are present.
+pub fn strip_harmony_channels(text: &str) -> String {
+    const FINAL_MARKER: &str = "<|channel|>final<|message|>";
+    if let Some((_, rest)) = text.rsplit_once(FINAL_MARKER) {
+        let end = rest
+            .find("<|end|>")
+            .or_else(|| rest.find("<|return|>"))
+            .unwrap_or(rest.len());
+        return rest[..end].trim().to_string();
+    }
+    text.to_string()
+}
+
 pub fn parse_reply(v: &Value) -> Result<ChatResponse, String> {
     let choice = v.get("choices").and_then(|c| c.as_arr()).and_then(|c| c.first()).ok_or("no choices in reply")?;
     let msg = choice.get("message").ok_or("no message in choice")?;
-    let text = msg.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
+    let raw_text = msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
+    let text = strip_harmony_channels(raw_text);
     let mut tool_calls = Vec::new();
     for c in msg.get("tool_calls").and_then(|t| t.as_arr()).map(|a| a.as_slice()).unwrap_or(&[]) {
         let f = c.get("function").ok_or("tool call without function")?;
@@ -139,7 +154,14 @@ pub fn parse_reply(v: &Value) -> Result<ChatResponse, String> {
         Some("stop") | None => if tool_calls.is_empty() { Stop::End } else { Stop::ToolUse },
         Some(other) => Stop::Other(other.to_string()),
     };
-    Ok(ChatResponse { text, tool_calls, stop, raw: None })
+    let usage = v.get("usage").and_then(|u| {
+        build_usage(
+            opt_u64(u.get("prompt_tokens")),
+            opt_u64(u.get("completion_tokens")),
+            opt_u64(u.get("prompt_tokens_details").and_then(|d| d.get("cached_tokens"))),
+        )
+    });
+    Ok(ChatResponse { text, tool_calls, stop, raw: None, usage })
 }
 
 /// Tolerantly parse LLM tool-call `arguments` JSON, repairing unescaped
@@ -351,5 +373,26 @@ mod tests {
         reasoning.effort = Some("max".into());
         let o3_body = build_body(&reasoning, "o3-mini", true);
         assert_eq!(o3_body.get("reasoning_effort").unwrap().as_str(), Some("high"));
+    }
+
+    #[test]
+    fn usage_parsing_handles_present_missing_and_negative() {
+        let with_usage = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":50}}}"#;
+        let (url, h) = mock::serve_once(200, with_usage);
+        let r = OpenAi::local("llama-server", &url, "qwen").chat(&req()).unwrap();
+        h.join().unwrap();
+        assert_eq!(r.usage, Some(crate::Usage { input: 200, output: 30, cached_input: Some(50) }));
+
+        let without_usage = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+        let (url, h) = mock::serve_once(200, without_usage);
+        let r2 = OpenAi::local("llama-server", &url, "qwen").chat(&req()).unwrap();
+        h.join().unwrap();
+        assert_eq!(r2.usage, None);
+
+        let neg_usage = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":-10,"completion_tokens":-3,"prompt_tokens_details":{"cached_tokens":-1}}}"#;
+        let (url, h) = mock::serve_once(200, neg_usage);
+        let r3 = OpenAi::local("llama-server", &url, "qwen").chat(&req()).unwrap();
+        h.join().unwrap();
+        assert_eq!(r3.usage, None);
     }
 }

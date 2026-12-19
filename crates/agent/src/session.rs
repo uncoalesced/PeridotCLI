@@ -11,7 +11,10 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static ID_SEQ: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug)]
 pub struct Session {
@@ -28,12 +31,19 @@ fn now() -> u64 {
 }
 
 /// Session ids become file names: lowercase hex and '-' only, so `--resume` can't name a path.
-fn check_id(id: &str) -> Result<(), String> {
+pub fn check_id(id: &str) -> Result<(), String> {
     if !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c) || c == '-') {
         Ok(())
     } else {
         Err(format!("bad session id '{id}'"))
     }
+}
+
+/// Mint a fresh `<hex_secs>-<4hex>` identifier for sessions and checkpoint groups.
+pub fn mint_id() -> String {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{:x}-{:04x}", now(), (nanos as u32 ^ std::process::id() ^ seq) & 0xffff)
 }
 
 fn read_entries(path: &Path) -> Result<Vec<Value>, String> {
@@ -53,11 +63,11 @@ impl Session {
     /// New session file with its `meta` entry.
     pub fn create(dir: &Path, provider: &str, model: &str, cwd: &Path) -> Result<Session, String> {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", tools::show(dir)))?;
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let id = format!("{:x}-{:04x}", now(), (nanos as u32 ^ std::process::id()) & 0xffff);
+        let id = mint_id();
         let mut s = Session { path: dir.join(format!("{id}.jsonl")), id, provider: provider.into(), last: String::new(), next: 1 };
         let meta = obj([
             ("type", "meta".into()),
+            ("version", Value::Int(2)),
             ("model", model.into()),
             ("cwd", tools::show(cwd).into()),
             ("time", Value::Int(now() as i64)),
@@ -95,7 +105,9 @@ impl Session {
             cur = str_of(e, "parent");
         }
         let mut msgs = Vec::new();
-        for e in chain.iter().rev().filter(|e| str_of(e, "type") != Some("meta")) {
+        for e in chain.iter().rev().filter(|e| {
+            !matches!(str_of(e, "type"), Some("meta" | "assistant_attempt"))
+        }) {
             let mut m = Message::from_json(e).map_err(|err| format!("session {id}: {err}"))?;
             if let Message::Assistant { text, tool_calls, raw } = &mut m {
                 if str_of(e, "provider") != Some(provider) {
@@ -125,6 +137,20 @@ impl Session {
     pub fn append(&mut self, m: &Message) -> Result<(), String> {
         let parent = self.last.clone();
         self.write(m.to_json(), Some(&parent))
+    }
+
+    /// Record an uncommitted or failed model attempt (`session.v2.jsonl` invariant:
+    /// logged for auditability, skipped when projecting model-visible conversation history).
+    pub fn append_attempt(&mut self, reason: &str, text: &str) -> Result<(), String> {
+        let parent = self.last.clone();
+        self.write(
+            obj([
+                ("type", "assistant_attempt".into()),
+                ("reason", reason.into()),
+                ("text", text.into()),
+            ]),
+            Some(&parent),
+        )
     }
 
     fn write(&mut self, mut v: Value, parent: Option<&str>) -> Result<(), String> {
@@ -279,5 +305,34 @@ mod tests {
         s.append(&Message::User("next".into())).unwrap();
         let (_, msgs) = Session::open(&d, &s.id, "anthropic").unwrap();
         assert_eq!(msgs, vec![Message::User("hi".into()), Message::User("next".into())]);
+    }
+
+    #[test]
+    fn session_v2_attempt_vs_commit_and_v1_compat() {
+        let d = dir("sessions-v2-compat");
+        // Write a v2 session with an uncommitted attempt.
+        let mut s = Session::create(&d, "openai", "gpt-5", &d).unwrap();
+        s.append(&Message::User("hello".into())).unwrap();
+        s.append_attempt("timeout", "partial draft").unwrap();
+        s.append(&asst("final answer", None)).unwrap();
+        let raw_v2 = fs::read_to_string(&s.path).unwrap();
+        assert!(raw_v2.contains(r#""version":2"#), "raw: {raw_v2}");
+        assert!(raw_v2.contains(r#""type":"assistant_attempt""#), "raw: {raw_v2}");
+        let (_, msgs) = Session::open(&d, &s.id, "openai").unwrap();
+        assert_eq!(msgs.len(), 2, "attempt must be hidden from model-visible replay");
+
+        // Write a legacy v1 session (no version field) and verify open() reads it cleanly.
+        let v1_id = "deadbeef-0001";
+        let v1_path = d.join(format!("{v1_id}.jsonl"));
+        fs::write(
+            &v1_path,
+            concat!(
+                r#"{"cwd":".","id":"e1","model":"m","parent":null,"provider":"openai","time":1,"type":"meta"}"#, "\n",
+                r#"{"id":"e2","parent":"e1","provider":"openai","text":"old q","type":"user"}"#, "\n",
+            ),
+        )
+        .unwrap();
+        let (_, v1_msgs) = Session::open(&d, v1_id, "openai").unwrap();
+        assert_eq!(v1_msgs, vec![Message::User("old q".into())]);
     }
 }

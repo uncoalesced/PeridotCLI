@@ -11,6 +11,8 @@ pub struct SkillMeta {
     pub description: String,
     pub targets: String,
     pub path: PathBuf,
+    pub disable_model_invocation: bool,
+    pub paths: Option<String>,
 }
 
 fn parse_frontmatter(text: &str, fallback_name: &str, path: PathBuf) -> Option<SkillMeta> {
@@ -21,6 +23,8 @@ fn parse_frontmatter(text: &str, fallback_name: &str, path: PathBuf) -> Option<S
     let mut name = fallback_name.to_string();
     let mut description = String::new();
     let mut targets = "both".to_string();
+    let mut disable_model_invocation = false;
+    let mut paths: Option<String> = None;
     let mut closed = false;
     for line in lines {
         let trimmed = line.trim();
@@ -34,6 +38,10 @@ fn parse_frontmatter(text: &str, fallback_name: &str, path: PathBuf) -> Option<S
                 "name" if !val.is_empty() => name = val,
                 "description" => description = val,
                 "targets" if !val.is_empty() => targets = val.to_ascii_lowercase(),
+                "disable-model-invocation" => {
+                    disable_model_invocation = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+                }
+                "paths" if !val.is_empty() => paths = Some(val),
                 _ => {}
             }
         }
@@ -44,7 +52,14 @@ fn parse_frontmatter(text: &str, fallback_name: &str, path: PathBuf) -> Option<S
     if !matches!(targets.as_str(), "both" | "local" | "cloud") {
         targets = "both".to_string();
     }
-    Some(SkillMeta { name, description, targets, path })
+    Some(SkillMeta {
+        name,
+        description,
+        targets,
+        path,
+        disable_model_invocation,
+        paths,
+    })
 }
 
 fn scan_dir(dir: &Path, out: &mut BTreeMap<String, SkillMeta>) {
@@ -76,15 +91,42 @@ fn scan_dir(dir: &Path, out: &mut BTreeMap<String, SkillMeta>) {
     }
 }
 
-/// Discover skills from `<root>/skills/*/SKILL.md`, then optional `extra_dir/*/SKILL.md`.
-/// Project-local skills win on name collisions.
-pub fn discover(root: &Path, extra_dir: Option<&Path>) -> Vec<SkillMeta> {
+/// Discover skills from `<root>/skills/*/SKILL.md`, then each dir in `extra_dirs/*/SKILL.md`.
+/// Project-local skills win on name collisions, followed by earlier `extra_dirs`.
+pub fn discover_with_extras(root: &Path, extra_dirs: &[PathBuf]) -> Vec<SkillMeta> {
     let mut map = BTreeMap::new();
     scan_dir(&root.join("skills"), &mut map);
-    if let Some(extra) = extra_dir {
+    for extra in extra_dirs {
         scan_dir(extra, &mut map);
     }
     map.into_values().collect()
+}
+
+/// Discover skills from `<root>/skills/*/SKILL.md`, then optional `extra_dir/*/SKILL.md`.
+/// Project-local skills win on name collisions.
+pub fn discover(root: &Path, extra_dir: Option<&Path>) -> Vec<SkillMeta> {
+    match extra_dir {
+        Some(extra) => discover_with_extras(root, &[extra.to_path_buf()]),
+        None => discover_with_extras(root, &[]),
+    }
+}
+
+/// Return true if a skill's optional `paths:` glob constraint matches any active path (or if unconstrained).
+pub fn matches_active_paths(skill: &SkillMeta, active_paths: &[&str]) -> bool {
+    let Some(ref raw) = skill.paths else {
+        return true;
+    };
+    let globs: Vec<&str> = raw
+        .split(|c| c == ',' || c == ';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if globs.is_empty() || active_paths.is_empty() {
+        return true;
+    }
+    globs
+        .iter()
+        .any(|g| active_paths.iter().any(|p| tools::glob_match(g, p)))
 }
 
 /// Format matching skills into a prompt catalog capped for local (~1500 chars) or cloud (~6000 chars).
@@ -94,6 +136,9 @@ pub fn format_catalog(skills: &[SkillMeta], is_local: bool) -> String {
     let mut lines = Vec::new();
     let mut used = 0usize;
     for s in skills {
+        if s.disable_model_invocation {
+            continue;
+        }
         if s.targets != "both" && s.targets != want {
             continue;
         }
@@ -149,6 +194,37 @@ mod tests {
         assert!(cloud_cat.contains("shared"));
         assert!(cloud_cat.contains("cloud-only"));
         assert!(!cloud_cat.contains("local-only"));
+
+        let _ = fs::remove_dir_all(scratch);
+    }
+
+    #[test]
+    fn skills_disable_model_invocation_and_paths_scoping() {
+        let scratch = &tools::test_scratch_dir("agent_skills_frontmatter");
+        let _ = fs::remove_dir_all(scratch);
+        let ws = scratch.join("ws");
+        fs::create_dir_all(ws.join("skills").join("manual-only")).unwrap();
+        fs::create_dir_all(ws.join("skills").join("rust-only")).unwrap();
+        fs::write(
+            ws.join("skills").join("manual-only").join("SKILL.md"),
+            "---\nname: manual-only\ndescription: User invoked only\ndisable-model-invocation: true\n---\nBody\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("skills").join("rust-only").join("SKILL.md"),
+            "---\nname: rust-only\ndescription: Rust crate rule\npaths: **/*.rs;Cargo.toml\n---\nBody\n",
+        )
+        .unwrap();
+
+        let found = discover(&ws, None);
+        let cat = format_catalog(&found, false);
+        assert!(!cat.contains("manual-only"), "disabled skill must not bloat prompt catalog");
+        assert!(cat.contains("rust-only"));
+
+        let rs = found.iter().find(|s| s.name == "rust-only").unwrap();
+        assert!(matches_active_paths(rs, &["crates/pcli/src/main.rs"]));
+        assert!(matches_active_paths(rs, &["Cargo.toml"]));
+        assert!(!matches_active_paths(rs, &["README.md"]));
 
         let _ = fs::remove_dir_all(scratch);
     }
