@@ -379,7 +379,16 @@ pub fn resolve_max_concurrency(
             let k = resolve_task_provider_kind(cfg, t.provider.as_deref(), default_provider_kind);
             is_local_provider_kind(&k)
         });
-    if any_local { 1 } else { 3 }
+    if any_local {
+        let instances = engine::parse_local_instances(cfg);
+        if !instances.is_empty() {
+            instances.iter().map(|i| i.parallel_slots).sum::<usize>().max(1)
+        } else {
+            engine::resolve_parallel_slots(cfg)
+        }
+    } else {
+        3
+    }
 }
 
 /// Extract `(final_text, error_message, aggregated_usage)` from `peridot exec --json` JSONL stdout.
