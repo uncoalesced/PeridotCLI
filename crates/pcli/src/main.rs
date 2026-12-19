@@ -4,7 +4,9 @@
 mod acp;
 mod arena;
 mod engine;
+mod hardware;
 mod home;
+mod hub;
 mod media;
 mod orchestrate;
 mod plugins;
@@ -383,14 +385,20 @@ pub(crate) fn build_tool_specs(
     let extra = cfg.get("tools.extra").map(|v| v != "false").unwrap_or(true);
     let is_local = engine::is_local_kind(active_kind);
     let has_delegate = engine::has_distinct_delegate_role(cfg, active_name, active_kind, active_model);
+    let cloud_on = cfg.get("cloud.enabled").map(|v| v != "false").unwrap_or(true);
+    let has_multi_local = engine::resolve_parallel_slots(cfg) > 1
+        || !engine::parse_local_instances(cfg).is_empty();
     let mut list = agent::tool_specs(extra);
     if is_local {
-        list.retain(|t| t.name != "local_model" && t.name != "subagent");
+        list.retain(|t| t.name != "local_model");
+        if !cloud_on && !has_multi_local {
+            list.retain(|t| t.name != "subagent");
+        }
     }
     if orchestrate::current_subagent_depth() >= 1 {
         list.retain(|t| t.name != "subagent");
     }
-    if !has_delegate {
+    if !has_delegate && !(is_local && cloud_on) {
         list.retain(|t| t.name != "delegate");
     }
     if !tools::media::diffusion_enabled(cfg) {
@@ -593,13 +601,18 @@ pub(crate) fn wire_ctx_handlers(
             Ok(pjson::dumps(&Value::Arr(hits)))
         }));
     }
-    if enable_local_delegate && orchestrate::current_subagent_depth() < 1 {
+    let cloud_on = cfg.get("cloud.enabled").map(|v| v != "false").unwrap_or(true);
+    let allow_subagents = (enable_local_delegate || enable_role_delegate || cloud_on)
+        && orchestrate::current_subagent_depth() < 1;
+    if allow_subagents {
         let sub_root = ctx.root.clone();
         let sub_cfg = cfg.clone();
         let sub_scratch = ctx.scratch.clone();
         ctx.subagent_handler = Some(Box::new(move |args| {
             let prompt = args.get("prompt").and_then(|v| v.as_str()).ok_or("missing 'prompt'")?;
             let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("read-only");
+            let provider = args.get("provider").and_then(|v| v.as_str()).map(str::to_string);
+            let model = args.get("model").and_then(|v| v.as_str()).map(str::to_string);
             if mode == "worktree" {
                 let val = orchestrate::run_worktree_subagent(&sub_root, prompt, &sub_cfg, &sub_scratch, None)?;
                 Ok(pjson::dumps(&val))
@@ -610,8 +623,8 @@ pub(crate) fn wire_ctx_handlers(
                         role: "worker".into(),
                         prompt: prompt.to_string(),
                         deps: Vec::new(),
-                        provider: None,
-                        model: None,
+                        provider,
+                        model,
                         base_url: None,
                         max_turns: 8,
                         max_tokens: None,
@@ -904,7 +917,15 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
     } else {
         agent::ponytail::format_reuse_map(&ctx.root, 2000)
     };
-    let assembled = agent::prompts::assemble_with_ponytail(
+    let hw_profile = hardware::load_cached_hardware();
+    let hw_env = hw_profile.as_ref().map(hardware::format_prompt_envelope);
+    let hw_ctx = hw_profile.as_ref().zip(hw_env.as_deref()).map(|(p, env)| {
+        agent::prompts::HardwarePromptCtx {
+            tier: p.tier.to_prompt_tier(),
+            envelope: env,
+        }
+    });
+    let assembled = agent::prompts::assemble_with_ponytail_and_hw(
         &agent::prompts::PromptContext {
             provider_kind: &spec.kind,
             model: spec.model.as_deref(),
@@ -926,6 +947,7 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
         ponytail_level,
         agent::ponytail::PonytailView::Active,
         &reuse_map,
+        hw_ctx.as_ref(),
     );
     let req = llm::ChatRequest {
         system: assembled.full_text,
@@ -1695,13 +1717,23 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some("doctor") => match setup::run_doctor(&cwd) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("peridot: {}", term_safe(&e));
-                ExitCode::FAILURE
+        Some("doctor") => {
+            if argv.iter().any(|a| a == "--hw") {
+                let hw = hardware::detect_hardware();
+                let saved = hardware::save_hardware_profile(&hw);
+                println!("{}", hardware::format_prompt_envelope(&hw));
+                if let Ok(p) = saved {
+                    println!("saved: {}", tools::show(&p));
+                }
             }
-        },
+            match setup::run_doctor(&cwd) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("peridot: {}", term_safe(&e));
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("skills") => match skills_cmd(&argv[1..], &cwd) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -1731,6 +1763,16 @@ fn main() -> ExitCode {
             }
         },
         Some("media") => match media::media_cmd(&argv[1..], &cwd) {
+            Ok(out) => {
+                println!("{}", term_safe(&out));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        Some("models") => match hub::models_cmd(&argv[1..]) {
             Ok(out) => {
                 println!("{}", term_safe(&out));
                 ExitCode::SUCCESS
@@ -2095,10 +2137,18 @@ mod tests {
         assert_eq!(j.get("reason").and_then(|v| v.as_str()), Some("HTTP 500"));
 
         let mut cfg = BTreeMap::new();
-        // No roles -> local omits both local_model and delegate; cloud offers local_model only
-        let local_plain = build_tool_specs(&cfg, "llama-server", "llama-server", None);
-        assert!(!local_plain.iter().any(|t| t.name == "local_model"));
-        assert!(!local_plain.iter().any(|t| t.name == "delegate"));
+        // Cloud disabled -> offline local omits local_model and delegate
+        let mut offline_cfg = BTreeMap::new();
+        offline_cfg.insert("cloud.enabled".into(), "false".into());
+        let local_offline = build_tool_specs(&offline_cfg, "llama-server", "llama-server", None);
+        assert!(!local_offline.iter().any(|t| t.name == "local_model"));
+        assert!(!local_offline.iter().any(|t| t.name == "delegate"));
+
+        // Cloud enabled (bidirectional) -> local orchestrator may call delegate/subagent to reach cloud
+        let local_bidir = build_tool_specs(&cfg, "llama-server", "llama-server", None);
+        assert!(!local_bidir.iter().any(|t| t.name == "local_model"));
+        assert!(local_bidir.iter().any(|t| t.name == "delegate"));
+        assert!(local_bidir.iter().any(|t| t.name == "subagent"));
 
         let cloud_plain = build_tool_specs(&cfg, "anthropic", "anthropic", None);
         assert!(cloud_plain.iter().any(|t| t.name == "local_model"));

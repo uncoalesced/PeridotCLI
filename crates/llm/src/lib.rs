@@ -322,8 +322,9 @@ pub(crate) fn parse_body(provider: &str, body: &str, secret: Option<&str>) -> Re
 }
 
 /// Model ids are put in URLs (Gemini) and request bodies: keep them to a safe alphabet.
+/// Permits Hugging Face / Hugging Bay / abliterated / quantized tags including `@`.
 pub(crate) fn check_model(model: &str) -> Result<(), LlmError> {
-    if !model.is_empty() && model.chars().all(|c| c.is_ascii_alphanumeric() || "._-:/".contains(c)) && !model.contains("..") {
+    if !model.is_empty() && model.chars().all(|c| c.is_ascii_alphanumeric() || "._-:/@".contains(c)) && !model.contains("..") {
         Ok(())
     } else {
         Err(LlmError::new(format!("invalid model id '{model}'"), None))

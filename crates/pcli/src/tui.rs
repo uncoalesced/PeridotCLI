@@ -2386,7 +2386,15 @@ fn execute_agent_turn(
     } else {
         agent::ponytail::format_reuse_map(tc.canon_root, 2000)
     };
-    let assembled = agent::prompts::assemble_with_ponytail(
+    let hw_profile = crate::hardware::load_cached_hardware();
+    let hw_env = hw_profile.as_ref().map(crate::hardware::format_prompt_envelope);
+    let hw_ctx = hw_profile.as_ref().zip(hw_env.as_deref()).map(|(p, env)| {
+        agent::prompts::HardwarePromptCtx {
+            tier: p.tier.to_prompt_tier(),
+            envelope: env,
+        }
+    });
+    let assembled = agent::prompts::assemble_with_ponytail_and_hw(
         &agent::prompts::PromptContext {
             provider_kind: &runtime.kind,
             model: runtime.model.as_deref(),
@@ -2408,6 +2416,7 @@ fn execute_agent_turn(
         ponytail_level,
         ponytail_view,
         &reuse_map,
+        hw_ctx.as_ref(),
     );
 
     let req = llm::ChatRequest {

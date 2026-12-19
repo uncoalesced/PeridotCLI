@@ -21,6 +21,66 @@ impl Drop for RunningEngine {
     }
 }
 
+/// Named local engine pool entry parsed from `[engine.instances.<name>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInstanceSpec {
+    pub name: String,
+    pub base_url: String,
+    pub model: Option<String>,
+    pub parallel_slots: usize,
+    pub device: Option<String>,
+}
+
+/// Resolve parallel slots for `llama-server`: explicit `[engine] parallel_slots` > cached hardware recommendation > 1.
+pub fn resolve_parallel_slots(cfg: &BTreeMap<String, String>) -> usize {
+    if let Some(raw) = cfg.get("engine.parallel_slots").map(String::as_str) {
+        let t = raw.trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
+            if let Ok(n) = t.parse::<usize>() {
+                return n.max(1);
+            }
+        }
+    }
+    crate::hardware::load_cached_hardware()
+        .map(|h| h.recommended_local_slots)
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Parse `[engine.instances.<id>]` entries for multi-instance local pools (e.g., parallel Qwen 4 instances).
+pub fn parse_local_instances(cfg: &BTreeMap<String, String>) -> Vec<LocalInstanceSpec> {
+    let mut grouped: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (k, v) in cfg {
+        let Some(rest) = k.strip_prefix("engine.instances.") else { continue };
+        let Some((name, field)) = rest.split_once('.') else { continue };
+        grouped
+            .entry(name.to_string())
+            .or_default()
+            .insert(field.to_string(), v.to_string());
+    }
+    let mut out = Vec::new();
+    for (name, fields) in grouped {
+        let base_url = fields
+            .get("base_url")
+            .cloned()
+            .or_else(|| fields.get("port").map(|p| format!("http://127.0.0.1:{}", p.trim())))
+            .unwrap_or_else(|| llm::defaults::LOCAL_URL.to_string());
+        let parallel_slots = fields
+            .get("parallel_slots")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        out.push(LocalInstanceSpec {
+            name,
+            base_url,
+            model: fields.get("model").cloned(),
+            parallel_slots,
+            device: fields.get("device").cloned(),
+        });
+    }
+    out
+}
+
 pub fn is_local_kind(kind: &str) -> bool {
     matches!(kind, "llama-server" | "strata-poly")
 }
@@ -180,9 +240,10 @@ pub fn ensure_local_engine(
         .get("engine.ngl")
         .map(String::as_str)
         .unwrap_or("99");
+    let slots = resolve_parallel_slots(cfg);
 
     status_cb(&format!(
-        "Loading {model_name} into VRAM and starting llama-server on {base_url}..."
+        "Loading {model_name} into VRAM and starting llama-server on {base_url} (slots={slots})..."
     ));
 
     let log_path = server_log_path(cfg);
@@ -196,10 +257,13 @@ pub fn ensure_local_engine(
     cmd.arg("-m")
         .arg(&model)
         .args(["--host", "127.0.0.1", "--port", &u.port.to_string()])
-        .args(["-ngl", ngl, "--ctx-size", ctx_size, "--jinja"])
+        .args(["-ngl", ngl, "--ctx-size", ctx_size, "-np", &slots.to_string(), "--jinja"])
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_log))
         .stderr(Stdio::from(err_log));
+    if let Some(dev) = cfg.get("engine.device").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        cmd.args(["--device", dev]);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

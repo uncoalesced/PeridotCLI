@@ -119,10 +119,25 @@ pub fn build_body(req: &ChatRequest, model: &str, cloud: bool) -> Value {
     body
 }
 
+/// Optional pure-std Harmony multi-channel framing stripper for local `gpt-oss` weights.
+/// Extracts the `<|channel|>final<|message|>...` body when Harmony channel tokens are present.
+pub fn strip_harmony_channels(text: &str) -> String {
+    const FINAL_MARKER: &str = "<|channel|>final<|message|>";
+    if let Some((_, rest)) = text.rsplit_once(FINAL_MARKER) {
+        let end = rest
+            .find("<|end|>")
+            .or_else(|| rest.find("<|return|>"))
+            .unwrap_or(rest.len());
+        return rest[..end].trim().to_string();
+    }
+    text.to_string()
+}
+
 pub fn parse_reply(v: &Value) -> Result<ChatResponse, String> {
     let choice = v.get("choices").and_then(|c| c.as_arr()).and_then(|c| c.first()).ok_or("no choices in reply")?;
     let msg = choice.get("message").ok_or("no message in choice")?;
-    let text = msg.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
+    let raw_text = msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
+    let text = strip_harmony_channels(raw_text);
     let mut tool_calls = Vec::new();
     for c in msg.get("tool_calls").and_then(|t| t.as_arr()).map(|a| a.as_slice()).unwrap_or(&[]) {
         let f = c.get("function").ok_or("tool call without function")?;
