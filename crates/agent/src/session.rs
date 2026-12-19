@@ -11,7 +11,10 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static ID_SEQ: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug)]
 pub struct Session {
@@ -28,12 +31,19 @@ fn now() -> u64 {
 }
 
 /// Session ids become file names: lowercase hex and '-' only, so `--resume` can't name a path.
-fn check_id(id: &str) -> Result<(), String> {
+pub fn check_id(id: &str) -> Result<(), String> {
     if !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c) || c == '-') {
         Ok(())
     } else {
         Err(format!("bad session id '{id}'"))
     }
+}
+
+/// Mint a fresh `<hex_secs>-<4hex>` identifier for sessions and checkpoint groups.
+pub fn mint_id() -> String {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{:x}-{:04x}", now(), (nanos as u32 ^ std::process::id() ^ seq) & 0xffff)
 }
 
 fn read_entries(path: &Path) -> Result<Vec<Value>, String> {
@@ -53,8 +63,7 @@ impl Session {
     /// New session file with its `meta` entry.
     pub fn create(dir: &Path, provider: &str, model: &str, cwd: &Path) -> Result<Session, String> {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", tools::show(dir)))?;
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let id = format!("{:x}-{:04x}", now(), (nanos as u32 ^ std::process::id()) & 0xffff);
+        let id = mint_id();
         let mut s = Session { path: dir.join(format!("{id}.jsonl")), id, provider: provider.into(), last: String::new(), next: 1 };
         let meta = obj([
             ("type", "meta".into()),

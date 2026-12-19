@@ -12,7 +12,11 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+pub mod checkpoint;
+pub mod sha256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -286,6 +290,8 @@ pub struct Ctx {
     pub learning_write_approval: bool,
     /// Optional handler for `persona_memory`, `skill_manage`, and `session_search` tools.
     pub learning_handler: Option<Box<dyn Fn(&str, &Value) -> Result<String, String>>>,
+    /// Optional reversible file checkpoint store for `write` and `edit` tools.
+    pub checkpoint: Option<Rc<checkpoint::CheckpointStore>>,
 }
 
     /// File names that usually hold keys or passwords. Templates like `.env.example` are not secret.
@@ -378,6 +384,7 @@ impl Ctx {
             local_model_handler: None,
             learning_write_approval: true,
             learning_handler: None,
+            checkpoint: None,
         })
     }
 
@@ -775,8 +782,15 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
             let p = ctx.resolve(arg(args, "path")?)?;
             let content = arg(args, "content")?;
             ctx.check("write", &p, &format!("write {}", show(&p)))?;
+            let pre = match &ctx.checkpoint {
+                Some(cp) => Some(cp.capture_pre(&p, ctx.protect_secrets)?),
+                None => None,
+            };
             // Temp file + swap: an interrupted write never leaves the old file empty.
             write_atomic(&p, content.as_bytes())?;
+            if let (Some(cp), Some(pre)) = (&ctx.checkpoint, pre) {
+                cp.record_post(pre, "write", content.as_bytes())?;
+            }
             Ok(format!("wrote {} bytes to {}", content.len(), show(&p)))
         }
         "edit" => {
@@ -789,7 +803,15 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
             let text = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", show(&p)))?;
             match text.matches(old).count() {
                 1 => {
-                    write_atomic(&p, text.replacen(old, new, 1).as_bytes())?;
+                    let pre = match &ctx.checkpoint {
+                        Some(cp) => Some(cp.capture_pre(&p, ctx.protect_secrets)?),
+                        None => None,
+                    };
+                    let updated = text.replacen(old, new, 1);
+                    write_atomic(&p, updated.as_bytes())?;
+                    if let (Some(cp), Some(pre)) = (&ctx.checkpoint, pre) {
+                        cp.record_post(pre, "edit", updated.as_bytes())?;
+                    }
                     Ok(format!("edited {}", show(&p)))
                 }
                 0 => Err(format!("old_text not found in {}", show(&p))),
