@@ -539,6 +539,7 @@ pub(crate) fn wire_ctx_handlers(
     let on = |k: &str| cfg.get(k).map(|v| v != "false").unwrap_or(true);
     ctx.secret_vars.extend(custom_env_keys(cfg));
     ctx.protect_secrets = on("tools.protect_secrets");
+    ctx.hooks = tools::hooks::parse_hooks(cfg);
     if let Some(ref mgr) = mcp_manager {
         let mgr_d = std::rc::Rc::clone(mgr);
         ctx.discover_tools_handler = Some(Box::new(move |query| {

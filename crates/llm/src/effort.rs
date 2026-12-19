@@ -104,7 +104,7 @@ fn match_override(model_l: &str, overrides: &BTreeMap<String, Vec<String>>) -> O
     let mut best: Option<(usize, &Vec<String>)> = None;
     for (pat, levels) in overrides {
         let p = pat.trim().to_ascii_lowercase();
-        if !p.is_empty() && model_l.contains(&p) && best.is_none_or(|(blen, _)| p.len() > blen) {
+        if !p.is_empty() && model_l.contains(&p) && best.map_or(true, |(blen, _)| p.len() > blen) {
             best = Some((p.len(), levels));
         }
     }
