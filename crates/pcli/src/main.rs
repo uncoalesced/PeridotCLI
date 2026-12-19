@@ -287,6 +287,7 @@ struct Args {
     max_turns: usize,
     max_tokens: i64,
     pub no_delegate: bool,
+    pub ponytail: Option<String>,
     verify: bool,
     json: bool,
     prompt: String,
@@ -321,6 +322,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--max-turns" => a.max_turns = val(x)?.parse().map_err(|_| "--max-turns needs a number")?,
             "--max-tokens" => a.max_tokens = val(x)?.parse().map_err(|_| "--max-tokens needs a number")?,
             "--no-delegate" => a.no_delegate = true,
+            "--ponytail" => a.ponytail = Some(val(x)?),
             "--verify" => a.verify = true,
             "--json" => a.json = true,
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
@@ -756,7 +758,20 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
     let ws_exts_owned = collect_workspace_exts(&ctx.root);
     let ws_exts: Vec<&str> = ws_exts_owned.iter().map(String::as_str).collect();
     let tool_names: Vec<&str> = tools_list.iter().map(|t| t.name.as_str()).collect();
-    let assembled = agent::system_prompt_sections_for_context(
+    let ponytail_level = if agent::ponytail::is_deactivation_command(&a.prompt) {
+        agent::ponytail::PonytailLevel::Off
+    } else if let Some(ref raw) = a.ponytail {
+        agent::ponytail::PonytailLevel::parse(raw)
+            .ok_or_else(|| fail(format!("invalid --ponytail level '{raw}' (use: off, lite, full, ultra)")))?
+    } else {
+        agent::ponytail::resolve_default_level(&cfg)
+    };
+    let reuse_map = if matches!(ponytail_level, agent::ponytail::PonytailLevel::Off) {
+        String::new()
+    } else {
+        agent::ponytail::format_reuse_map(&ctx.root, 2000)
+    };
+    let assembled = agent::prompts::assemble_with_ponytail(
         &agent::prompts::PromptContext {
             provider_kind: &spec.kind,
             model: spec.model.as_deref(),
@@ -775,6 +790,9 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
         &docs,
         &profile,
         &skills_cat,
+        ponytail_level,
+        agent::ponytail::PonytailView::Active,
+        &reuse_map,
     );
     let req = llm::ChatRequest {
         system: assembled.full_text,
@@ -1389,6 +1407,129 @@ fn run_cmd(argv: &[String], cwd: &Path) -> Result<(i32, String, bool), (bool, St
     Ok((code, out, json))
 }
 
+fn debt_cmd(argv: &[String], cwd: &Path) -> Result<(String, bool), String> {
+    let mut target = cwd.to_path_buf();
+    let mut json = false;
+    let mut it = argv.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--cd" => target = PathBuf::from(it.next().ok_or("--cd needs a path")?),
+            "--json" => json = true,
+            other => return Err(format!("unknown debt option '{other}' (use: --cd <dir>, --json)")),
+        }
+    }
+    let markers = tools::debt::scan_debt(&target);
+    if json {
+        let arr: Vec<Value> = markers
+            .iter()
+            .map(|m| {
+                obj([
+                    ("file", m.file.as_str().into()),
+                    ("line", (m.line as i64).into()),
+                    ("summary", m.summary.as_str().into()),
+                    ("ceiling", m.ceiling.as_deref().unwrap_or("").into()),
+                    ("upgrade", m.upgrade.as_deref().unwrap_or("").into()),
+                    ("no_trigger", m.no_trigger.into()),
+                ])
+            })
+            .collect();
+        Ok((pjson::dumps(&Value::Arr(arr)), true))
+    } else {
+        Ok((tools::debt::format_debt_report(&markers), false))
+    }
+}
+
+pub(crate) fn projects_list_and_prune(projects_txt: &Path, prune: bool) -> Result<(Vec<(String, String)>, usize), String> {
+    let Ok(raw) = std::fs::read_to_string(projects_txt) else {
+        return Ok((Vec::new(), 0));
+    };
+    let mut kept = Vec::new();
+    let mut kept_lines = Vec::new();
+    let mut removed = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, '\t');
+        let id = parts.next().unwrap_or("").trim();
+        let path_str = parts.next().unwrap_or("").trim();
+        if id.is_empty() || path_str.is_empty() {
+            continue;
+        }
+        if prune && !Path::new(path_str).exists() {
+            removed += 1;
+            continue;
+        }
+        kept.push((id.to_string(), path_str.to_string()));
+        kept_lines.push(format!("{id}\t{path_str}"));
+    }
+    if prune && removed > 0 {
+        let body = if kept_lines.is_empty() { String::new() } else { format!("{}\n", kept_lines.join("\n")) };
+        tools::write_atomic(projects_txt, body.as_bytes())?;
+    }
+    Ok((kept, removed))
+}
+
+fn projects_cmd(argv: &[String]) -> Result<String, String> {
+    let cfg = load_config();
+    let projects_txt = data_dir(&cfg).join("projects.txt");
+    let sub = argv.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => {
+            let (rows, _) = projects_list_and_prune(&projects_txt, false)?;
+            if rows.is_empty() {
+                Ok("no registered projects yet (run `peridot memory init` inside a repo)".into())
+            } else {
+                Ok(rows
+                    .iter()
+                    .map(|(id, p)| {
+                        let exists = if Path::new(p).exists() { "ok" } else { "missing" };
+                        format!("{id}\t[{exists}]\t{p}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+        }
+        "prune" => {
+            let (rows, removed) = projects_list_and_prune(&projects_txt, true)?;
+            Ok(format!("pruned {removed} missing project(s); {} remaining", rows.len()))
+        }
+        other => Err(format!("unknown projects subcommand '{other}' (use: list, prune)")),
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+
+    #[test]
+    fn projects_list_and_prune_removes_missing_only() {
+        let base = tools::test_scratch_dir("projects_prune");
+        let _ = std::fs::remove_dir_all(&base);
+        let alive = base.join("alive");
+        std::fs::create_dir_all(&alive).unwrap();
+        let missing = base.join("gone");
+        let ptxt = base.join("projects.txt");
+        let content = format!(
+            "aaaa1111bbbb2222\t{}\ncccc3333dddd4444\t{}\n",
+            tools::show(&alive),
+            tools::show(&missing)
+        );
+        std::fs::write(&ptxt, content).unwrap();
+
+        let (before, _) = projects_list_and_prune(&ptxt, false).unwrap();
+        assert_eq!(before.len(), 2);
+
+        let (after, removed) = projects_list_and_prune(&ptxt, true).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].0, "aaaa1111bbbb2222");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -1423,6 +1564,30 @@ fn main() -> ExitCode {
         },
         Some("workspace" | "ws") => match workspace_cmd(&argv[1..], &cwd) {
             Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        Some("debt") => match debt_cmd(&argv[1..], &cwd) {
+            Ok((out, json)) => {
+                if json {
+                    println!("{out}");
+                } else {
+                    println!("{}", term_safe(&out));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        Some("projects") => match projects_cmd(&argv[1..]) {
+            Ok(out) => {
+                println!("{}", term_safe(&out));
+                ExitCode::SUCCESS
+            }
             Err(e) => {
                 eprintln!("peridot: {}", term_safe(&e));
                 ExitCode::FAILURE

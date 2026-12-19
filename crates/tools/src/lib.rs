@@ -17,6 +17,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub mod checkpoint;
+pub mod debt;
 pub mod mcp;
 pub mod sha256;
 
@@ -436,6 +437,30 @@ impl Ctx {
     pub fn resolve(&self, p: &str) -> Result<PathBuf, String> {
         let joined = if Path::new(p).is_absolute() { PathBuf::from(p) } else { self.root.join(p) };
         resolve_normalized(&joined)
+    }
+
+    /// Resolve a path for read-only lookup. If `p` is relative and missing under primary `self.root`,
+    /// probe attached `self.roots[1..]` and return an unambiguous match (or error if > 1 match).
+    pub fn resolve_for_read(&self, p: &str) -> Result<PathBuf, String> {
+        let primary = self.resolve(p)?;
+        if Path::new(p).is_absolute() || p == "." || fs::symlink_metadata(&primary).is_ok() {
+            return Ok(primary);
+        }
+        let mut hits = Vec::new();
+        for extra in self.roots.iter().skip(1) {
+            let candidate = resolve_normalized(&extra.join(p))?;
+            if fs::symlink_metadata(&candidate).is_ok() {
+                hits.push(candidate);
+            }
+        }
+        match hits.as_slice() {
+            [one] => Ok(one.clone()),
+            [] => Ok(primary),
+            many => Err(format!(
+                "ambiguous relative path '{p}' matches multiple attached workspaces: {}",
+                many.iter().map(|m| show(m)).collect::<Vec<_>>().join(", ")
+            )),
+        }
     }
 
     pub fn add_root(&mut self, dir: &Path) -> Result<PathBuf, String> {
@@ -860,7 +885,7 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
             }
         }
         "read" => {
-            let p = ctx.resolve(arg(args, "path")?)?;
+            let p = ctx.resolve_for_read(arg(args, "path")?)?;
             ctx.check("read", &p, &format!("read {}", show(&p)))?;
             let offset = int_arg(args, "offset", 1).max(1) as usize;
             let limit = int_arg(args, "limit", 2000).clamp(1, 2000) as usize;
@@ -919,7 +944,7 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
         }
         "grep" => {
             let pat = arg(args, "pattern")?;
-            let p = ctx.resolve(args.get("path").and_then(|v| v.as_str()).unwrap_or("."))?;
+            let p = ctx.resolve_for_read(args.get("path").and_then(|v| v.as_str()).unwrap_or("."))?;
             ctx.check("grep", &p, &format!("grep {}", show(&p)))?;
             if pat.is_empty() {
                 return Err("pattern is empty".into());
@@ -929,7 +954,7 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
             Ok(if hits.is_empty() { "no matches".into() } else { hits.join("\n") })
         }
         "ls" => {
-            let p = ctx.resolve(args.get("path").and_then(|v| v.as_str()).unwrap_or("."))?;
+            let p = ctx.resolve_for_read(args.get("path").and_then(|v| v.as_str()).unwrap_or("."))?;
             ctx.check("ls", &p, &format!("ls {}", show(&p)))?;
             let rd = fs::read_dir(&p).map_err(|e| format!("{}: {e}", show(&p)))?;
             let mut rows: Vec<String> = rd
@@ -953,7 +978,7 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
         }
         "find" => {
             let pat = arg(args, "pattern")?.replace('\\', "/");
-            let p = ctx.resolve(args.get("path").and_then(|v| v.as_str()).unwrap_or("."))?;
+            let p = ctx.resolve_for_read(args.get("path").and_then(|v| v.as_str()).unwrap_or("."))?;
             ctx.check("find", &p, &format!("find {}", show(&p)))?;
             if pat.is_empty() || pat.len() > 200 {
                 return Err("pattern must be 1-200 characters".into());
@@ -1774,5 +1799,32 @@ mod tests {
         let out = run(&c, tool_name, &a(r#"{"msg":"auto"}"#)).unwrap();
         assert_eq!(out, "dispatched:mcp__stub__echo:auto");
         assert_eq!(*asked_count.borrow(), 4);
+    }
+
+    #[test]
+    fn multi_root_relative_read_fallback_and_ambiguous_rejection() {
+        let base = test_scratch_dir("multi_root_rel");
+        let _ = fs::remove_dir_all(&base);
+        let r1 = base.join("primary");
+        let r2 = base.join("extra_a");
+        let r3 = base.join("extra_b");
+        fs::create_dir_all(&r1).unwrap();
+        fs::create_dir_all(&r2).unwrap();
+        fs::create_dir_all(&r3).unwrap();
+        fs::write(r2.join("only_a.txt"), "alpha").unwrap();
+        fs::write(r2.join("both.txt"), "from-a").unwrap();
+        fs::write(r3.join("both.txt"), "from-b").unwrap();
+
+        let mut c = Ctx::new(&r1, Mode::ReadOnly, base.join("scratch"), Box::new(|_| false)).unwrap();
+        c.add_root(&r2).unwrap();
+        c.add_root(&r3).unwrap();
+
+        let got = run(&c, "read", &obj([("path", "only_a.txt".into())])).unwrap();
+        assert!(got.contains("alpha"), "got: {got}");
+
+        let err = run(&c, "read", &obj([("path", "both.txt".into())])).unwrap_err();
+        assert!(err.contains("ambiguous"), "unexpected err: {err}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
