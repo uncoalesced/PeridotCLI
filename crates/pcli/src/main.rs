@@ -5,6 +5,7 @@ mod acp;
 mod arena;
 mod engine;
 mod home;
+mod media;
 mod orchestrate;
 mod plugins;
 mod setup;
@@ -392,6 +393,9 @@ pub(crate) fn build_tool_specs(
     if !has_delegate {
         list.retain(|t| t.name != "delegate");
     }
+    if !diffusion_allowed(cfg) {
+        list.retain(|t| t.name != "media_generate_image" && t.name != "media_generate_video");
+    }
     list.retain(|t| t.name != "discover_tools");
     list
 }
@@ -510,6 +514,28 @@ pub(crate) fn wire_ctx_handlers(
     on_delegate_fallback: Option<Box<dyn Fn(&str, &str, &str)>>,
     mcp_manager: Option<std::rc::Rc<tools::mcp::McpManager>>,
 ) {
+    if diffusion_allowed(cfg) {
+        let client = std::rc::Rc::new(tools::media::SdCppClient::from_config(cfg));
+        let root_m = ctx.root.clone();
+        ctx.media_handler = Some(Box::new(move |tool_name, args| match tool_name {
+            "media_generate_image" => {
+                let prompt = args.get("prompt").and_then(|v| v.as_str()).ok_or("missing 'prompt'")?;
+                let size = args.get("size").and_then(|v| v.as_str()).unwrap_or("512x512");
+                let out_s = args.get("out_path").and_then(|v| v.as_str()).ok_or("missing 'out_path'")?;
+                let out_p = tools::resolve_normalized(&root_m.join(out_s))?;
+                if !out_p.starts_with(&root_m) {
+                    return Err("out_path escapes workspace root".into());
+                }
+                let val = client.generate_image(prompt, size, &out_p)?;
+                Ok(pjson::dumps(&val))
+            }
+            "media_generate_video" => {
+                let val = client.submit_video_job(args)?;
+                Ok(pjson::dumps(&val))
+            }
+            _ => Err(format!("unknown media tool '{tool_name}'")),
+        }));
+    }
     let on = |k: &str| cfg.get(k).map(|v| v != "false").unwrap_or(true);
     ctx.secret_vars.extend(custom_env_keys(cfg));
     ctx.protect_secrets = on("tools.protect_secrets");
@@ -1659,6 +1685,16 @@ fn main() -> ExitCode {
                 } else {
                     println!("{}", term_safe(&out));
                 }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        Some("media") => match media::media_cmd(&argv[1..], &cwd) {
+            Ok(out) => {
+                println!("{}", term_safe(&out));
                 ExitCode::SUCCESS
             }
             Err(e) => {

@@ -20,6 +20,7 @@ pub mod checkpoint;
 pub mod debt;
 pub mod hooks;
 pub mod mcp;
+pub mod media;
 pub mod rea;
 pub mod sha256;
 pub mod win_job;
@@ -229,7 +230,7 @@ pub fn decide_combined(
     bash_cmd: Option<&str>,
 ) -> Decision {
     use Decision::*;
-    if tool.starts_with("mcp__") {
+    if tool.starts_with("mcp__") || matches!(tool, "media_generate_image" | "media_generate_video") {
         return if perm == PermissionMode::Plan {
             Deny
         } else {
@@ -336,6 +337,8 @@ pub struct Ctx {
     pub subagent_handler: Option<Box<dyn Fn(&Value) -> Result<String, String>>>,
     /// Optional handler for progressive `discover_tools` search when > 12 MCP tools exist.
     pub discover_tools_handler: Option<Box<dyn Fn(&str) -> Result<String, String>>>,
+    /// Optional handler for opt-in `media_generate_image` / `media_generate_video` tools.
+    pub media_handler: Option<Box<dyn Fn(&str, &Value) -> Result<String, String>>>,
     /// Exit code of the latest `bash` tool execution (cleared at the start of `tools::run`).
     pub last_bash_exit_code: RefCell<Option<i32>>,
 }
@@ -437,6 +440,7 @@ impl Ctx {
             mcp_handler: None,
             subagent_handler: None,
             discover_tools_handler: None,
+            media_handler: None,
             last_bash_exit_code: RefCell::new(None),
         })
     }
@@ -762,6 +766,14 @@ pub fn specs() -> Vec<(&'static str, &'static str, Value)> {
                 ("prompt", "string", "Self-contained task brief for the child agent"),
                 ("mode", "string", "read-only | worktree (default read-only)"),
             ], &["prompt"])),
+        ("media_generate_image", "Opt-in local sd-server image generation (requires [media] enabled and allow_diffusion).",
+            schema(&[
+                ("prompt", "string", "Image prompt"),
+                ("size", "string", "Image dimensions e.g. 512x512"),
+                ("out_path", "string", "Output file path inside workspace"),
+            ], &["prompt", "out_path"])),
+        ("media_generate_video", "Opt-in local sd-server async video job submission (requires [media] enabled and allow_diffusion).",
+            schema(&[("prompt", "string", "Video generation prompt")], &["prompt"])),
     ]
 }
 
@@ -1051,6 +1063,13 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
             match &ctx.subagent_handler {
                 Some(h) => h(args),
                 None => Err("subagent handler is not active in this mode".into()),
+            }
+        }
+        "media_generate_image" | "media_generate_video" => {
+            ctx.check(name, &ctx.root, &format!("{name} (opt-in diffusion)"))?;
+            match &ctx.media_handler {
+                Some(h) => h(name, args),
+                None => Err("diffusion generation is disabled by default; set [media] enabled = true and allow_diffusion = true".into()),
             }
         }
         name if name.starts_with("mcp__") => {
