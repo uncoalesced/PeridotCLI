@@ -14,6 +14,8 @@ pub mod root;
 pub mod store;
 pub mod write;
 
+pub use tools::test_scratch_dir;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 

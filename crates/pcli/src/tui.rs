@@ -3124,7 +3124,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         let out_path = canon_root.join(dest);
                         if !pmem::root::path_is_under(&out_path, &canon_root) {
                             println!("{}[error]{} export path must stay inside workspace", p.error, p.reset);
-                        } else if let Err(e) = fs::write(&out_path, payload.as_bytes()) {
+                        } else if let Err(e) = tools::write_atomic(&out_path, payload.as_bytes()) {
                             println!("{}[error]{} {e}", p.error, p.reset);
                         } else {
                             println!("{}[export]{} wrote {}", p.accent, p.reset, tools::show(&out_path));
@@ -3694,8 +3694,10 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                     }
                     let ws_profile = canon_root.join("USER.md");
                     if !ws_profile.exists() {
-                        let _ = fs::write(&ws_profile, "# User Profile\n\n- Keep edits concise and verified.\n");
-                        println!("{}[init]{} created {}", p.accent, p.reset, tools::show(&ws_profile));
+                        match tools::write_atomic(&ws_profile, b"# User Profile\n\n- Keep edits concise and verified.\n") {
+                            Ok(()) => println!("{}[init]{} created {}", p.accent, p.reset, tools::show(&ws_profile)),
+                            Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
+                        }
                     }
                 }
                 "/review" => {
