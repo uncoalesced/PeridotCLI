@@ -38,6 +38,20 @@ pub fn build_body(req: &ChatRequest, model: &str, cloud: bool) -> Value {
     for m in &req.messages {
         match m {
             Message::User(t) => msgs.push(obj([("role", "user".into()), ("content", t.as_str().into())])),
+            Message::UserMultimodal { text, images } => {
+                let mut parts = Vec::new();
+                if !text.is_empty() {
+                    parts.push(obj([("type", "text".into()), ("text", text.as_str().into())]));
+                }
+                for img in images {
+                    let url = format!("data:{};base64,{}", img.mime, img.data_b64);
+                    parts.push(obj([
+                        ("type", "image_url".into()),
+                        ("image_url", obj([("url", url.into())])),
+                    ]));
+                }
+                msgs.push(obj([("role", "user".into()), ("content", Value::Arr(parts))]));
+            }
             Message::Assistant { text, tool_calls, .. } => {
                 let mut a = obj([
                     ("role", "assistant".into()),

@@ -56,8 +56,16 @@ pub struct ToolResult {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ImagePart {
+    pub mime: String,
+    pub data_b64: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     User(String),
+    UserMultimodal { text: String, images: Vec<ImagePart> },
     /// `raw`: the provider's own assistant content, replayed verbatim on the next request
     /// (Anthropic thinking blocks and Gemini thought signatures must come back unchanged).
     Assistant { text: String, tool_calls: Vec<ToolCall>, raw: Option<Value> },
@@ -129,6 +137,25 @@ impl Message {
         use pjson::obj;
         match self {
             Message::User(t) => obj([("type", "user".into()), ("text", t.as_str().into())]),
+            Message::UserMultimodal { text, images } => obj([
+                ("type", "user_multimodal".into()),
+                ("text", text.as_str().into()),
+                (
+                    "images",
+                    Value::Arr(
+                        images
+                            .iter()
+                            .map(|img| {
+                                obj([
+                                    ("mime", img.mime.as_str().into()),
+                                    ("data_b64", img.data_b64.as_str().into()),
+                                    ("label", img.label.as_str().into()),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]),
             Message::Assistant { text, tool_calls, raw } => obj([
                 ("type", "assistant".into()),
                 ("text", text.as_str().into()),
@@ -152,6 +179,20 @@ impl Message {
         let arr = |k: &str| v.get(k).and_then(|x| x.as_arr()).cloned().unwrap_or_default();
         match v.get("type").and_then(|t| t.as_str()) {
             Some("user") => Ok(Message::User(s(v, "text")?)),
+            Some("user_multimodal") => {
+                let text = s(v, "text")?;
+                let images = arr("images")
+                    .iter()
+                    .map(|img| {
+                        Ok(ImagePart {
+                            mime: s(img, "mime")?,
+                            data_b64: s(img, "data_b64")?,
+                            label: img.get("label").and_then(|x| x.as_str()).unwrap_or("[Image]").to_string(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(Message::UserMultimodal { text, images })
+            }
             Some("assistant") => Ok(Message::Assistant {
                 text: s(v, "text")?,
                 tool_calls: arr("tool_calls")
@@ -370,6 +411,31 @@ mod tests {
             let back = Message::from_json(&pjson::parse(&pjson::dumps(&m.to_json())).unwrap()).unwrap();
             assert_eq!(back, m);
         }
+        let mm = Message::UserMultimodal {
+            text: "describe".into(),
+            images: vec![ImagePart {
+                mime: "image/png".into(),
+                data_b64: "AQID".into(),
+                label: "[Image #1]".into(),
+            }],
+        };
+        let mm_back = Message::from_json(&pjson::parse(&pjson::dumps(&mm.to_json())).unwrap()).unwrap();
+        assert_eq!(mm_back, mm);
+
+        let req = ChatRequest {
+            system: String::new(),
+            messages: vec![mm],
+            tools: vec![],
+            max_tokens: 128,
+            effort: None,
+            thinking: false,
+        };
+        let oai = pjson::dumps(&openai::build_body(&req, "gpt-6.2-astra", true));
+        assert!(oai.contains("data:image/png;base64,AQID"));
+        let ant = pjson::dumps(&anthropic::build_body(&req, "claude-opus-5-5"));
+        assert!(ant.contains("\"type\":\"image\"") && ant.contains("\"data\":\"AQID\""));
+        let gem = pjson::dumps(&gemini::build_body("gemini-4-hydrogen", &req));
+        assert!(gem.contains("\"inlineData\"") && gem.contains("\"data\":\"AQID\""));
     }
 
     #[test]
