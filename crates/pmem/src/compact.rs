@@ -2,7 +2,10 @@
 use std::path::Path;
 
 use crate::indexer::{load_graph, save_graph};
-use crate::store::{check_fact_freshness, check_module_freshness, read_facts, read_ledger, write_facts, Freshness};
+use crate::store::{
+    append_history, check_fact_freshness, check_module_freshness, now_secs, read_facts, read_ledger, write_facts,
+    Freshness, HistoryEvent,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct CompactReport {
@@ -22,6 +25,9 @@ pub fn compact_memory(root: &Path, mem_dir: &Path, dry_run: bool) -> Result<Comp
     // 1. Facts compaction (Deduplication + Missing-anchor archival)
     let mut facts = read_facts(mem_dir)?;
     let mut facts_changed = false;
+    let mut history_events = Vec::new();
+    let ts = now_secs();
+    let commit = crate::git::head_short(root);
 
     // Deduplication (never delete!)
     // Normalizes (kind, title.to_ascii_lowercase().trim(), body.to_ascii_lowercase().trim()) for active facts.
@@ -49,9 +55,20 @@ pub fn compact_memory(root: &Path, mem_dir: &Path, dry_run: bool) -> Result<Comp
 
             if k_i == k_j && t_i == t_j && b_i == b_j {
                 // fact[i] is older than fact[j]
+                let prev = facts[i].status.clone();
                 facts[i].status = "superseded".to_string();
                 report.deduplicated_facts += 1;
                 facts_changed = true;
+                history_events.push(HistoryEvent {
+                    ts,
+                    target_id: facts[i].id.clone(),
+                    action: "compact_supersede".into(),
+                    origin: "compact".into(),
+                    commit: commit.clone(),
+                    prev_status: Some(prev),
+                    new_status: Some("superseded".into()),
+                    reason: format!("duplicate of {}", facts[j].id),
+                });
                 break; // fact[i] is now superseded, stop comparing it
             }
         }
@@ -66,15 +83,29 @@ pub fn compact_memory(root: &Path, mem_dir: &Path, dry_run: bool) -> Result<Comp
         }
         if !f.anchors.is_empty() {
             if let Freshness::Missing(_) = check_fact_freshness(root, f) {
+                let prev = f.status.clone();
                 f.status = "archived_missing".to_string();
                 report.missing_facts_archived += 1;
                 facts_changed = true;
+                history_events.push(HistoryEvent {
+                    ts,
+                    target_id: f.id.clone(),
+                    action: "compact_archive_missing".into(),
+                    origin: "compact".into(),
+                    commit: commit.clone(),
+                    prev_status: Some(prev),
+                    new_status: Some("archived_missing".into()),
+                    reason: "missing anchor path".into(),
+                });
             }
         }
     }
 
     if !dry_run && facts_changed {
         write_facts(mem_dir, &facts)?;
+        for ev in history_events {
+            let _ = append_history(mem_dir, &ev);
+        }
     }
 
     // 2. Module freshness audit
@@ -165,6 +196,8 @@ mod tests {
             status: "active".to_string(),
             created_at: 100,
             supersedes: None,
+            certainty: "verified".to_string(),
+            verified_commit: None,
         };
         let f2 = Fact {
             id: "F002".to_string(),
@@ -178,6 +211,8 @@ mod tests {
             status: "active".to_string(),
             created_at: 200,
             supersedes: None,
+            certainty: "verified".to_string(),
+            verified_commit: None,
         };
         let f3 = Fact {
             id: "F003".to_string(),
@@ -195,6 +230,8 @@ mod tests {
             status: "active".to_string(),
             created_at: 300,
             supersedes: None,
+            certainty: "inferred".to_string(),
+            verified_commit: None,
         };
 
         write_facts(&mem_dir, &[f1, f2, f3]).unwrap();

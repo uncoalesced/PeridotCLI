@@ -2,7 +2,7 @@
 use std::fs;
 use std::path::Path;
 use crate::store::{
-    valid_id, parse_pmd, now_secs, LedgerEntry, write_atomic, write_deps
+    append_history, now_secs, parse_pmd, read_ledger, valid_id, write_atomic, write_deps, HistoryEvent, LedgerEntry,
 };
 
 pub struct WriteModuleReq {
@@ -199,16 +199,35 @@ pub fn write_module(
     let content_sha256 = crate::hash::sha256_hex(pmd_bytes);
 
     // 11. Upsert ledger
+    let ts = now_secs();
+    let commit = crate::git::head_short(root);
+    let prev_status = read_ledger(mem_dir)
+        .ok()
+        .and_then(|list| list.into_iter().find(|e| e.id == req.id).map(|e| e.status));
     let entry = LedgerEntry {
         id: req.id.clone(),
         topic: req.topic.clone(),
         covers: req.covers.clone(),
         origin: req.origin.clone(),
         status: "active".to_string(),
-        updated_at: now_secs(),
+        updated_at: ts,
         content_sha256,
+        verified_commit: commit.clone(),
     };
     LedgerEntry::upsert_ledger(mem_dir, entry.clone())?;
+    let _ = append_history(
+        mem_dir,
+        &HistoryEvent {
+            ts,
+            target_id: entry.id.clone(),
+            action: if prev_status.is_some() { "update_module" } else { "write_module" }.into(),
+            origin: entry.origin.clone(),
+            commit,
+            prev_status,
+            new_status: Some("active".into()),
+            reason: entry.topic.clone(),
+        },
+    );
 
     Ok(entry)
 }
@@ -291,6 +310,8 @@ mod tests {
             status: "".to_string(),
             created_at: 0,
             supersedes: None,
+            certainty: "verified".to_string(),
+            verified_commit: None,
         };
 
         let appended = append_fact(&mem_dir, fact, &root).unwrap();

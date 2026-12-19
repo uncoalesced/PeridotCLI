@@ -138,22 +138,79 @@ pub fn format_packed_recall(header: &str, packed: &crate::rank::PackedResult, js
 
 /// Formats a full detail Tier 2 trace for a fact.
 pub fn format_trace(fact: &Fact, freshness: &Freshness, json: bool) -> String {
+    let anchors_json: Vec<pjson::Value> = fact
+        .anchors
+        .iter()
+        .map(|a| {
+            let prefix: String = a.sha256.chars().take(12).collect();
+            pjson::obj([
+                ("path", a.path.as_str().into()),
+                (
+                    "symbol",
+                    a.symbol
+                        .as_deref()
+                        .map(pjson::Value::from)
+                        .unwrap_or(pjson::Value::Null),
+                ),
+                ("sha256", a.sha256.as_str().into()),
+                ("sha256_prefix", prefix.as_str().into()),
+            ])
+        })
+        .collect();
     if json {
         let mut m = BTreeMap::new();
         m.insert("id".to_string(), pjson::Value::Str(fact.id.clone()));
         m.insert("kind".to_string(), pjson::Value::Str(fact.kind.clone()));
         m.insert("status".to_string(), pjson::Value::Str(fact.status.clone()));
+        m.insert("certainty".to_string(), pjson::Value::Str(fact.certainty.clone()));
+        m.insert(
+            "verified_commit".to_string(),
+            fact.verified_commit
+                .as_deref()
+                .map(pjson::Value::from)
+                .unwrap_or(pjson::Value::Null),
+        );
+        m.insert("created_at".to_string(), pjson::Value::Int(fact.created_at as i64));
         m.insert("freshness".to_string(), pjson::Value::Str(freshness_label(freshness)));
         m.insert("origin".to_string(), pjson::Value::Str(fact.origin.clone()));
+        m.insert("anchors".to_string(), pjson::Value::Arr(anchors_json));
         m.insert("title".to_string(), pjson::Value::Str(fact.title.clone()));
         m.insert("body".to_string(), pjson::Value::Str(fact.body.clone()));
         m.insert("rationale".to_string(), pjson::Value::Str(fact.rationale.clone()));
+        m.insert(
+            "supersedes".to_string(),
+            fact.supersedes
+                .as_deref()
+                .map(pjson::Value::from)
+                .unwrap_or(pjson::Value::Null),
+        );
         return pjson::dumps(&pjson::Value::Obj(m));
     }
 
     let mut out = String::new();
     out.push_str(&format!("TRACE: {}\n", fact.id));
-    out.push_str(&format!("Kind: {} | Status: {} | Freshness: {} | Origin: {}\n", fact.kind, fact.status, freshness_label(freshness), fact.origin));
+    out.push_str(&format!(
+        "Kind: {} | Certainty: {} | Status: {} | Freshness: {} | Origin: {}\n",
+        fact.kind,
+        fact.certainty,
+        fact.status,
+        freshness_label(freshness),
+        fact.origin
+    ));
+    out.push_str(&format!(
+        "Commit: {} | Created-At: {}\n",
+        fact.verified_commit.as_deref().unwrap_or("none"),
+        fact.created_at
+    ));
+    if !fact.anchors.is_empty() {
+        out.push_str("Anchors:\n");
+        for a in &fact.anchors {
+            let sym = a.symbol.as_deref().map(|s| format!("::{s}")).unwrap_or_default();
+            let sha_p: String = a.sha256.chars().take(12).collect();
+            let sha_s = if sha_p.is_empty() { "none" } else { sha_p.as_str() };
+            out.push_str(&format!("  - {}{} (sha256:{})\n", term_safe(&a.path), term_safe(&sym), sha_s));
+        }
+    }
     out.push_str(&format!("Title: {}\n\n", term_safe(&fact.title)));
     out.push_str("Body:\n");
     out.push_str(&term_safe(&fact.body));
@@ -196,6 +253,7 @@ mod tests {
             status: "active".to_string(),
             updated_at: 0,
             content_sha256: "".to_string(),
+            verified_commit: None,
         };
         let router = format_tier0_router(Some("abc1234"), &[(entry, Freshness::Fresh, 120)], &[], &[], false);
         assert!(router.contains("<memory_data>"));

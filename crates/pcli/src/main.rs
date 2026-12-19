@@ -78,7 +78,11 @@ Subcommands:
   focus <path|symbol> [--budget N] [--json]      Recall indexed symbols & memory focused on target
   query <text> [--budget N] [--json]             Search memory and indexed symbols via BM25 + RRF
   trace <id> [--json]                            Show full fact or .pmd module by ID
-  record --title T --body B [--kind K] [--rationale R] [--anchor P]... [--supersedes ID]
+  why <id> [--json]                              Show anchors, origin, certainty, commit, and freshness
+  history <id> [--json]                          Show append-only history and supersedes chain
+  conflicts [--json]                             Detect contradictory active facts sharing anchors
+  audit [--json]                                 Summarize certainty, freshness, untrusted, and secret anchors
+  record --title T --body B [--kind K] [--certainty C] [--rationale R] [--anchor P]... [--supersedes ID]
                                                  Append verified fact and update BM25 index
   ingest <file | ->                              Import JSONL facts and update BM25 index
   build                                          Re-index dirty files, mine sessions, update AGENTS.md
@@ -948,6 +952,7 @@ fn memory_cmd_with_cfg(argv: &[String], cfg: &BTreeMap<String, String>, cwd: &Pa
         }
         "record" => {
             let kind = flag_val(sub_args, "--kind").unwrap_or_else(|| "decision".into());
+            let certainty = flag_val(sub_args, "--certainty").unwrap_or_else(|| "inferred".into());
             let title = flag_val(sub_args, "--title").ok_or("record needs --title")?;
             let body = flag_val(sub_args, "--body").ok_or("record needs --body")?;
             let rationale = flag_val(sub_args, "--rationale").unwrap_or_default();
@@ -971,10 +976,24 @@ fn memory_cmd_with_cfg(argv: &[String], cfg: &BTreeMap<String, String>, cwd: &Pa
                 status: "active".into(),
                 created_at: 0,
                 supersedes,
+                certainty,
+                verified_commit: None,
             };
             let saved = pmem::record_fact(&root, fact)?;
             format!("recorded fact {} ({})", saved.id, saved.title)
         }
+        "why" => {
+            let pos = memory_positional_args(sub_args);
+            let id = pos.first().copied().ok_or("why needs <id>")?;
+            pmem::why(&root, id, json)?
+        }
+        "history" => {
+            let pos = memory_positional_args(sub_args);
+            let id = pos.first().copied().ok_or("history needs <id>")?;
+            pmem::history(&root, id, json)?
+        }
+        "conflicts" => pmem::conflicts(&root, json)?,
+        "audit" => pmem::audit(&root, json)?,
         "ingest" => {
             let src = sub_args.first().map(String::as_str).unwrap_or("-");
             let text = if src == "-" {
@@ -1648,6 +1667,10 @@ mod tests {
             memory_positional_args(&v(&["auth", "--budget", "900", "tokens"])),
             vec!["auth", "tokens"]
         );
+        assert_eq!(
+            memory_positional_args(&v(&["--certainty", "verified", "--path", "a.rs", "F001", "--json"])),
+            vec!["F001"]
+        );
         assert!(same_workspace_path(Path::new(r"\\?\E:\Peridot CLI"), Path::new(r"E:\Peridot CLI")));
     }
 
@@ -1788,11 +1811,28 @@ mod tests {
 }
 
 fn memory_positional_args(args: &[String]) -> Vec<&str> {
+    const VALUE_FLAGS: &[&str] = &[
+        "--budget",
+        "--cd",
+        "--path",
+        "--topic",
+        "--query",
+        "--section",
+        "--title",
+        "--body",
+        "--kind",
+        "--rationale",
+        "--origin",
+        "--anchor",
+        "--supersedes",
+        "--certainty",
+        "--write-skill",
+    ];
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if a == "--budget" {
+        if VALUE_FLAGS.contains(&a) {
             i += 2;
             continue;
         }

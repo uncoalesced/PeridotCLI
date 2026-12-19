@@ -610,6 +610,291 @@ pub fn live_view(root_path: &Path, kind: &str) -> Result<String, String> {
     }
 }
 
+fn norm_anchor_path(p: &str) -> String {
+    let norm = p.trim().replace('\\', "/");
+    if cfg!(windows) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
+}
+
+fn token_set(text: &str) -> std::collections::BTreeSet<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s.len() >= 3)
+        .collect()
+}
+
+pub fn why(root_path: &Path, id: &str, json: bool) -> Result<String, String> {
+    let proj_root = root::find_project_root(root_path);
+    let mem_dir = root::memory_dir(&proj_root);
+    let facts = store::read_facts(&mem_dir)?;
+    if let Some(f) = facts.iter().find(|x| x.id == id) {
+        let fresh = store::check_fact_freshness(&proj_root, f);
+        return Ok(format::format_trace(f, &fresh, json));
+    }
+    let ledger = store::read_ledger(&mem_dir)?;
+    if let Some(entry) = ledger.iter().find(|e| e.id == id) {
+        let fresh = store::check_module_freshness(&proj_root, &mem_dir, entry);
+        let fresh_str = format::freshness_label(&fresh);
+        if json {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert("id".into(), pjson::Value::Str(entry.id.clone()));
+            m.insert("kind".into(), pjson::Value::Str("module".into()));
+            m.insert("topic".into(), pjson::Value::Str(entry.topic.clone()));
+            m.insert("origin".into(), pjson::Value::Str(entry.origin.clone()));
+            m.insert("status".into(), pjson::Value::Str(entry.status.clone()));
+            m.insert("certainty".into(), pjson::Value::Str("verified".into()));
+            m.insert(
+                "verified_commit".into(),
+                entry
+                    .verified_commit
+                    .as_deref()
+                    .map(pjson::Value::from)
+                    .unwrap_or(pjson::Value::Null),
+            );
+            m.insert("updated_at".into(), pjson::Value::Int(entry.updated_at as i64));
+            m.insert("freshness".into(), pjson::Value::Str(fresh_str));
+            m.insert("covers".into(), pjson::strs(&entry.covers));
+            return Ok(pjson::dumps(&pjson::Value::Obj(m)));
+        }
+        return Ok(format!(
+            "WHY: {} (module)\nTopic: {}\nOrigin: {} | Status: {} | Freshness: {}\nCommit: {} | Updated-At: {}\nCovers: {}",
+            entry.id,
+            format::term_safe(&entry.topic),
+            format::term_safe(&entry.origin),
+            entry.status,
+            fresh_str,
+            entry.verified_commit.as_deref().unwrap_or("none"),
+            entry.updated_at,
+            entry.covers.join(", ")
+        ));
+    }
+    Err(format!("memory id '{id}' not found"))
+}
+
+pub fn history(root_path: &Path, id: &str, json: bool) -> Result<String, String> {
+    let proj_root = root::find_project_root(root_path);
+    let mem_dir = root::memory_dir(&proj_root);
+    let events = store::read_history(&mem_dir)?;
+    let facts = store::read_facts(&mem_dir)?;
+
+    let mut chain = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut cur = Some(id.to_string());
+    while let Some(cid) = cur {
+        if !seen_ids.insert(cid.clone()) {
+            break;
+        }
+        if let Some(f) = facts.iter().find(|x| x.id == cid) {
+            chain.push(f.id.clone());
+            cur = f.supersedes.clone();
+        } else {
+            break;
+        }
+    }
+    for f in &facts {
+        if f.supersedes.as_deref() == Some(id) && seen_ids.insert(f.id.clone()) {
+            chain.push(f.id.clone());
+        }
+    }
+
+    let matching: Vec<&store::HistoryEvent> = events
+        .iter()
+        .filter(|ev| ev.target_id == id || seen_ids.contains(&ev.target_id))
+        .collect();
+
+    if matching.is_empty() && !facts.iter().any(|f| f.id == id) {
+        return Err(format!("no history found for '{id}'"));
+    }
+
+    if json {
+        let evs: Vec<pjson::Value> = matching.iter().map(|e| e.to_json()).collect();
+        return Ok(pjson::dumps(&pjson::obj([
+            ("id", id.into()),
+            ("supersedes_chain", pjson::strs(&chain)),
+            ("events", pjson::Value::Arr(evs)),
+        ])));
+    }
+
+    let mut lines = vec![format!("HISTORY: {} (chain: {})", id, if chain.is_empty() { id.to_string() } else { chain.join(" -> ") })];
+    for ev in matching {
+        lines.push(format!(
+            "  ts={} target={} action={} origin={} commit={} {} -> {} ({})",
+            ev.ts,
+            ev.target_id,
+            ev.action,
+            format::term_safe(&ev.origin),
+            ev.commit.as_deref().unwrap_or("-"),
+            ev.prev_status.as_deref().unwrap_or("-"),
+            ev.new_status.as_deref().unwrap_or("-"),
+            format::term_safe(&ev.reason)
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+pub fn conflicts(root_path: &Path, json: bool) -> Result<String, String> {
+    let proj_root = root::find_project_root(root_path);
+    let mem_dir = root::memory_dir(&proj_root);
+    let facts = store::read_facts(&mem_dir)?;
+    let active: Vec<&store::Fact> = facts
+        .iter()
+        .filter(|f| f.status == "active" || f.status.is_empty())
+        .collect();
+
+    let mut found: Vec<(&store::Fact, &store::Fact, Vec<String>)> = Vec::new();
+    for i in 0..active.len() {
+        for j in (i + 1)..active.len() {
+            let a = active[i];
+            let b = active[j];
+            if a.supersedes.as_deref() == Some(b.id.as_str())
+                || b.supersedes.as_deref() == Some(a.id.as_str())
+            {
+                continue;
+            }
+            if a.title.trim().eq_ignore_ascii_case(b.title.trim())
+                && a.body.trim().eq_ignore_ascii_case(b.body.trim())
+            {
+                continue;
+            }
+            let a_paths: std::collections::BTreeSet<String> =
+                a.anchors.iter().map(|x| norm_anchor_path(&x.path)).collect();
+            let shared: Vec<String> = b
+                .anchors
+                .iter()
+                .map(|x| norm_anchor_path(&x.path))
+                .filter(|p| !p.is_empty() && a_paths.contains(p))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if shared.is_empty() {
+                continue;
+            }
+            let ta = token_set(&format!("{} {}", a.title, a.body));
+            let tb = token_set(&format!("{} {}", b.title, b.body));
+            let inter = ta.intersection(&tb).count();
+            let union = ta.union(&tb).count();
+            let jaccard = if union == 0 { 0.0 } else { inter as f64 / union as f64 };
+            let same_sym = a.anchors.iter().any(|xa| {
+                xa.symbol.is_some()
+                    && b.anchors.iter().any(|xb| {
+                        norm_anchor_path(&xa.path) == norm_anchor_path(&xb.path)
+                            && xa.symbol == xb.symbol
+                    })
+            });
+            if jaccard >= 0.2 || same_sym {
+                found.push((a, b, shared));
+            }
+        }
+    }
+
+    if json {
+        let items: Vec<pjson::Value> = found
+            .iter()
+            .map(|(a, b, shared)| {
+                pjson::obj([
+                    ("fact_a", a.id.as_str().into()),
+                    ("fact_b", b.id.as_str().into()),
+                    ("title_a", a.title.as_str().into()),
+                    ("title_b", b.title.as_str().into()),
+                    ("shared_anchors", pjson::strs(shared)),
+                ])
+            })
+            .collect();
+        return Ok(pjson::dumps(&pjson::obj([
+            ("count", (found.len() as i64).into()),
+            ("conflicts", pjson::Value::Arr(items)),
+        ])));
+    }
+
+    if found.is_empty() {
+        return Ok("CONFLICTS: 0 active conflicts detected".into());
+    }
+    let mut lines = vec![format!("CONFLICTS: {} pair(s) sharing anchors without supersedes:", found.len())];
+    for (a, b, shared) in found {
+        lines.push(format!(
+            "  - {} ({}) vs {} ({}) on [{}]",
+            a.id,
+            format::term_safe(&a.title),
+            b.id,
+            format::term_safe(&b.title),
+            shared.join(", ")
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+pub fn audit(root_path: &Path, json: bool) -> Result<String, String> {
+    let proj_root = root::find_project_root(root_path);
+    let mem_dir = root::memory_dir(&proj_root);
+    let facts = store::read_facts(&mem_dir)?;
+
+    let mut by_certainty: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut fresh_count = 0usize;
+    let mut stale_count = 0usize;
+    let mut missing_anchors = 0usize;
+    let mut unverified_count = 0usize;
+    let mut untrusted_origin = 0usize;
+    let mut secret_anchors = 0usize;
+    let mut hash_cache = HashMap::new();
+
+    for f in &facts {
+        let cert = if f.certainty.trim().is_empty() {
+            "unclassified".to_string()
+        } else {
+            f.certainty.clone()
+        };
+        *by_certainty.entry(cert).or_insert(0) += 1;
+
+        if f.origin.contains("untrusted") {
+            untrusted_origin += 1;
+        }
+        for a in &f.anchors {
+            if tools::is_secret_file(Path::new(&a.path)) {
+                secret_anchors += 1;
+            }
+        }
+        match store::check_fact_freshness_cached(&proj_root, f, &mut hash_cache) {
+            store::Freshness::Fresh => fresh_count += 1,
+            store::Freshness::Stale(_) => stale_count += 1,
+            store::Freshness::Missing(_) => missing_anchors += 1,
+            store::Freshness::Unverified => unverified_count += 1,
+        }
+    }
+
+    if json {
+        let mut cert_obj = std::collections::BTreeMap::new();
+        for (k, v) in &by_certainty {
+            cert_obj.insert(k.clone(), pjson::Value::Int(*v as i64));
+        }
+        return Ok(pjson::dumps(&pjson::obj([
+            ("total_facts", (facts.len() as i64).into()),
+            ("certainty", pjson::Value::Obj(cert_obj)),
+            ("fresh", (fresh_count as i64).into()),
+            ("stale", (stale_count as i64).into()),
+            ("missing_anchors", (missing_anchors as i64).into()),
+            ("unverified", (unverified_count as i64).into()),
+            ("untrusted_origin", (untrusted_origin as i64).into()),
+            ("secret_anchors", (secret_anchors as i64).into()),
+        ])));
+    }
+
+    let cert_summary: Vec<String> = by_certainty.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    Ok(format!(
+        "AUDIT | facts={} | certainty=[{}] | fresh={} stale={} missing={} unverified={} | untrusted_origin={} secret_anchors={}",
+        facts.len(),
+        if cert_summary.is_empty() { "none".into() } else { cert_summary.join(", ") },
+        fresh_count,
+        stale_count,
+        missing_anchors,
+        unverified_count,
+        untrusted_origin,
+        secret_anchors
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,6 +936,8 @@ mod tests {
                 status: "active".into(),
                 created_at: 0,
                 supersedes: None,
+                certainty: "user-decided".into(),
+                verified_commit: None,
             },
         )
         .unwrap();
@@ -662,6 +949,133 @@ mod tests {
         // Also confirm record_fact rebuilt BM25 so query finds the new fact immediately
         let q_out = query(&root, &cfg, "demo crate name", None, false).unwrap();
         assert!(q_out.contains("Workspace name"), "expected BM25 query to find newly recorded fact:\n{q_out}");
+
+        let _ = fs::remove_dir_all(scratch);
+    }
+
+    #[test]
+    fn provenance_why_history_conflicts_audit_and_legacy_load() {
+        let scratch = &tools::test_scratch_dir("pmem_provenance_test");
+        let _ = fs::remove_dir_all(scratch);
+        let root = scratch.join("repo");
+        let data = scratch.join("data");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/auth.rs"), "pub fn login() -> bool { true }\n").unwrap();
+        fs::write(root.join(".env"), "SECRET=1234\n").unwrap();
+
+        let cfg = MemoryConfig::default();
+        init(&root, &data, &cfg, false, None).unwrap();
+        let mem_dir = root::memory_dir(&root);
+
+        // Legacy facts.jsonl entry without certainty or verified_commit loads as "unclassified"
+        let legacy_line = r#"{"id":"F001","kind":"invariant","title":"Legacy invariant","body":"Never panic","rationale":"","anchors":[],"tags":[],"origin":"legacy","status":"active","created_at":10,"supersedes":null}"#;
+        fs::write(mem_dir.join("facts.jsonl"), format!("{legacy_line}\n")).unwrap();
+        let loaded = store::read_facts(&mem_dir).unwrap();
+        assert_eq!(loaded[0].certainty, "unclassified");
+        assert_eq!(loaded[0].verified_commit, None);
+        // Tier 0 invariant filtering still sees legacy invariant
+        let tier0 = recall(&root, &cfg, None, None, None, None, None, false).unwrap();
+        assert!(tier0.contains("Legacy invariant"), "{tier0}");
+
+        // Record fact F002, then supersede it with F003, plus conflicting F004 on src/auth.rs
+        let f2 = record_fact(
+            &root,
+            store::Fact {
+                id: String::new(),
+                kind: "decision".into(),
+                title: "Auth token TTL".into(),
+                body: "Auth session uses 15m TTL tokens".into(),
+                rationale: "initial".into(),
+                anchors: vec![store::Anchor { path: "src/auth.rs".into(), symbol: None, sha256: String::new() }],
+                tags: vec![],
+                origin: "cli".into(),
+                status: "active".into(),
+                created_at: 0,
+                supersedes: None,
+                certainty: "inferred".into(),
+                verified_commit: Some("abc1234".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(f2.id, "F002");
+
+        let f3 = record_fact(
+            &root,
+            store::Fact {
+                id: String::new(),
+                kind: "decision".into(),
+                title: "Auth token TTL".into(),
+                body: "Auth session uses 60m TTL tokens".into(),
+                rationale: "extended".into(),
+                anchors: vec![store::Anchor { path: "src/auth.rs".into(), symbol: None, sha256: String::new() }],
+                tags: vec![],
+                origin: "cli".into(),
+                status: "active".into(),
+                created_at: 0,
+                supersedes: Some("F002".into()),
+                certainty: "verified".into(),
+                verified_commit: Some("def5678".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(f3.id, "F003");
+
+        // why <id> prints anchor, commit, certainty, freshness
+        let why_out = why(&root, "F003", false).unwrap();
+        assert!(why_out.contains("src/auth.rs") && why_out.contains("def5678") && why_out.contains("verified") && why_out.contains("FRESH"), "{why_out}");
+
+        // history <id> shows supersede event
+        let hist_out = history(&root, "F002", false).unwrap();
+        assert!(hist_out.contains("superseded") && hist_out.contains("F003"), "{hist_out}");
+
+        // Conflicting active fact F004 on src/auth.rs without supersedes link
+        record_fact(
+            &root,
+            store::Fact {
+                id: String::new(),
+                kind: "decision".into(),
+                title: "Auth token TTL policy".into(),
+                body: "Auth session uses 5m TTL tokens".into(),
+                rationale: "contradictory".into(),
+                anchors: vec![store::Anchor { path: "src/auth.rs".into(), symbol: None, sha256: String::new() }],
+                tags: vec![],
+                origin: "parent:untrusted".into(),
+                status: "active".into(),
+                created_at: 0,
+                supersedes: None,
+                certainty: "temporary".into(),
+                verified_commit: None,
+            },
+        )
+        .unwrap();
+
+        let conf_out = conflicts(&root, false).unwrap();
+        assert!(conf_out.contains("F003") && conf_out.contains("F004") && conf_out.contains("src/auth.rs"), "{conf_out}");
+
+        // Audit counts untrusted origin and secret anchor
+        record_fact(
+            &root,
+            store::Fact {
+                id: String::new(),
+                kind: "gotcha".into(),
+                title: "Env note".into(),
+                body: "Avoid leaking env".into(),
+                rationale: "".into(),
+                anchors: vec![store::Anchor { path: ".env".into(), symbol: None, sha256: String::new() }],
+                tags: vec![],
+                origin: "cli".into(),
+                status: "active".into(),
+                created_at: 0,
+                supersedes: None,
+                certainty: "user-decided".into(),
+                verified_commit: None,
+            },
+        )
+        .unwrap();
+
+        let aud_json = pjson::parse(&audit(&root, true).unwrap()).unwrap();
+        assert_eq!(aud_json.get("untrusted_origin").and_then(|v| v.as_int()), Some(1));
+        assert_eq!(aud_json.get("secret_anchors").and_then(|v| v.as_int()), Some(1));
 
         let _ = fs::remove_dir_all(scratch);
     }
