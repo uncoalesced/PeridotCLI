@@ -9,6 +9,7 @@ mod home;
 mod hub;
 mod media;
 mod orchestrate;
+mod paste;
 mod plugins;
 mod setup;
 mod term_unix;
@@ -1856,6 +1857,58 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("theme") => {
+            let sub = argv.get(1).map(String::as_str).unwrap_or("list");
+            match sub {
+                "list" => {
+                    println!("Built-in themes:");
+                    for tk in theme::ThemeKind::all() {
+                        println!("  {:<14} {}", tk.name(), tk.description());
+                    }
+                    let custom = theme::list_custom_themes();
+                    if !custom.is_empty() {
+                        println!("Custom themes ({}):", home::themes_dir().display());
+                        for c in custom {
+                            println!("  {c}");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                "custom" => match theme::prompt_custom_theme() {
+                    Ok((ct, _, path)) => {
+                        let mut cfg = load_config();
+                        cfg.insert("ui.theme".into(), ct.name.clone());
+                        let _ = home::write_config(&cfg);
+                        println!("Saved custom theme '{}' -> {} (activated)", ct.name, path.display());
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("peridot: {}", term_safe(&e));
+                        ExitCode::FAILURE
+                    }
+                },
+                name => {
+                    let target = if name == "set" {
+                        argv.get(2).map(String::as_str).unwrap_or("")
+                    } else {
+                        name
+                    };
+                    if let Some((resolved, _)) = theme::resolve_active_palette(target) {
+                        let mut cfg = load_config();
+                        cfg.insert("ui.theme".into(), resolved.clone());
+                        if let Err(e) = home::write_config(&cfg) {
+                            eprintln!("peridot: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                        println!("Theme set to '{resolved}'");
+                        ExitCode::SUCCESS
+                    } else {
+                        eprintln!("peridot: unknown theme '{target}' (try `peridot theme list` or `peridot theme custom`)");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        }
         Some("wire") => match wire::wire_cmd(&argv[1..], &cwd) {
             Ok(out) => {
                 println!("{}", term_safe(&out));

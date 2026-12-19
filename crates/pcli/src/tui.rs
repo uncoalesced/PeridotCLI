@@ -3,6 +3,7 @@
 //! upward/inline live `/`, `/model`, `/effort`, `/permissions`, `/access` popups, Shift+Tab permission cycling,
 //! full Ctrl+ editing/clipboard, persistent themes, and multi-workspace support.
 
+use crate::paste::{self, PasteStore};
 use crate::theme::{self, Palette, ThemeKind, GEM_CORE_COL_OFFSET, GEM_CORE_ROW_OFFSET};
 use crate::{engine, home, setup, TuiOpts};
 use llm::Message;
@@ -30,7 +31,7 @@ pub const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd { name: "/connect", desc: "Connect a model provider & API key" },
     SlashCmd { name: "/provider", desc: "Switch provider (llama-server, strata-poly, nim, anthropic, openai, gemini)" },
     SlashCmd { name: "/workspace", desc: "Manage attached workspace folders (list | add <dir> | remove <dir>)" },
-    SlashCmd { name: "/theme", desc: "Switch persistent theme (peridot, uncoalesced, obsidian, amber, phosphor)" },
+    SlashCmd { name: "/theme", desc: "Switch theme (peridot, uncoalesced, obsidian, amber, phosphor, sandy-shores, custom)" },
     SlashCmd { name: "/wire", desc: "Toggle or check native Agent Wire live internet access (/wire [on|off|status])" },
     SlashCmd { name: "/skills", desc: "List, install, pin, or unarchive skills (/skills install|pin|unarchive)" },
     SlashCmd { name: "/learn", desc: "Distill this workflow or topic into a reusable skill (/learn [topic])" },
@@ -52,7 +53,7 @@ pub const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd { name: "/compact", desc: "Summarize older turns to free context" },
     SlashCmd { name: "/context", desc: "Inspect prompt sections, budget, pruning, and compaction (/context [budget|explain <sec>])" },
     SlashCmd { name: "/fork", desc: "Branch current conversation into a new session" },
-    SlashCmd { name: "/export", desc: "Export session messages as JSON" },
+    SlashCmd { name: "/export", desc: "Export session messages as JSON or self-contained HTML (--html [file])" },
     SlashCmd { name: "/reload", desc: "Reload config, AGENTS.md, USER.md, and skills" },
     SlashCmd { name: "/sessions", desc: "List saved sessions" },
     SlashCmd { name: "/mode", desc: "Legacy alias for permission policy (read-only | workspace-write | yolo)" },
@@ -97,9 +98,43 @@ pub struct LineEditor {
     pub buf: Vec<char>,
     pub cursor: usize,
     pub selected_all: bool,
+    undo_stack: Vec<(Vec<char>, usize)>,
+    redo_stack: Vec<(Vec<char>, usize)>,
 }
 
 impl LineEditor {
+    pub fn snapshot_undo(&mut self) {
+        if self.undo_stack.len() >= 64 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push((self.buf.clone(), self.cursor));
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if let Some((prev_buf, prev_cur)) = self.undo_stack.pop() {
+            self.redo_stack.push((self.buf.clone(), self.cursor));
+            self.buf = prev_buf;
+            self.cursor = prev_cur.min(self.buf.len());
+            self.selected_all = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if let Some((next_buf, next_cur)) = self.redo_stack.pop() {
+            self.undo_stack.push((self.buf.clone(), self.cursor));
+            self.buf = next_buf;
+            self.cursor = next_cur.min(self.buf.len());
+            self.selected_all = false;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn as_string(&self) -> String {
         self.buf.iter().collect()
     }
@@ -262,6 +297,7 @@ impl LineEditor {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(windows, allow(dead_code))]
 enum InputEvent {
     Char(char),
     Enter,
@@ -287,6 +323,15 @@ enum InputEvent {
     CtrlV,
     CtrlW,
     CtrlX,
+    AltV,
+    CmdV,
+    CmdC,
+    CmdX,
+    CmdA,
+    CmdZ,
+    CmdShiftZ,
+    PasteStart,
+    PasteEnd,
 }
 
 #[cfg(windows)]
@@ -302,7 +347,10 @@ mod platform_console {
     const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
     const LEFT_CTRL_PRESSED: u32 = 0x0008;
     const RIGHT_CTRL_PRESSED: u32 = 0x0004;
+    const LEFT_ALT_PRESSED: u32 = 0x0002;
+    const RIGHT_ALT_PRESSED: u32 = 0x0001;
     const SHIFT_PRESSED: u32 = 0x0010;
+    const VK_V: u16 = 0x56;
     const KEY_EVENT: u16 = 0x0001;
     const VK_BACK: u16 = 0x08;
     const VK_TAB: u16 = 0x09;
@@ -448,32 +496,38 @@ mod platform_console {
                     continue;
                 }
                 let ctrl = (ke.dw_control_key_state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
+                let alt = (ke.dw_control_key_state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
                 let shift = (ke.dw_control_key_state & SHIFT_PRESSED) != 0;
-                let ev = match ke.u_char {
-                    1 => Some(InputEvent::CtrlA),
-                    3 => Some(InputEvent::CtrlC),
-                    4 => Some(InputEvent::CtrlD),
-                    11 => Some(InputEvent::CtrlK),
-                    12 => Some(InputEvent::CtrlL),
-                    21 => Some(InputEvent::CtrlU),
-                    22 => Some(InputEvent::CtrlV),
-                    23 => Some(InputEvent::CtrlW),
-                    24 => Some(InputEvent::CtrlX),
-                    _ => match ke.w_virtual_key_code {
-                        VK_LEFT => Some(if ctrl { InputEvent::WordLeft } else { InputEvent::Left }),
-                        VK_RIGHT => Some(if ctrl { InputEvent::WordRight } else { InputEvent::Right }),
-                        VK_HOME => Some(InputEvent::Home),
-                        VK_END => Some(InputEvent::End),
-                        VK_DELETE => Some(InputEvent::Delete),
-                        VK_UP => Some(InputEvent::Up),
-                        VK_DOWN => Some(InputEvent::Down),
-                        VK_TAB => Some(if shift { InputEvent::ShiftTab } else { InputEvent::Tab }),
-                        VK_ESCAPE => Some(InputEvent::Esc),
-                        VK_BACK => Some(InputEvent::Backspace),
-                        VK_RETURN => Some(InputEvent::Enter),
-                        _ if ke.u_char >= 32 => char::from_u32(ke.u_char as u32).map(InputEvent::Char),
-                        _ => None,
-                    },
+                let ev = if alt && !ctrl && ke.w_virtual_key_code == VK_V {
+                    Some(InputEvent::AltV)
+                } else {
+                    match ke.u_char {
+                        1 => Some(InputEvent::CtrlA),
+                        3 => Some(InputEvent::CtrlC),
+                        4 => Some(InputEvent::CtrlD),
+                        11 => Some(InputEvent::CtrlK),
+                        12 => Some(InputEvent::CtrlL),
+                        21 => Some(InputEvent::CtrlU),
+                        22 => Some(InputEvent::CtrlV),
+                        23 => Some(InputEvent::CtrlW),
+                        24 => Some(InputEvent::CtrlX),
+                        26 => Some(if shift { InputEvent::CmdShiftZ } else { InputEvent::CmdZ }),
+                        _ => match ke.w_virtual_key_code {
+                            VK_LEFT => Some(if ctrl { InputEvent::WordLeft } else { InputEvent::Left }),
+                            VK_RIGHT => Some(if ctrl { InputEvent::WordRight } else { InputEvent::Right }),
+                            VK_HOME => Some(InputEvent::Home),
+                            VK_END => Some(InputEvent::End),
+                            VK_DELETE => Some(InputEvent::Delete),
+                            VK_UP => Some(InputEvent::Up),
+                            VK_DOWN => Some(InputEvent::Down),
+                            VK_TAB => Some(if shift { InputEvent::ShiftTab } else { InputEvent::Tab }),
+                            VK_ESCAPE => Some(InputEvent::Esc),
+                            VK_BACK => Some(InputEvent::Backspace),
+                            VK_RETURN => Some(InputEvent::Enter),
+                            _ if ke.u_char >= 32 => char::from_u32(ke.u_char as u32).map(InputEvent::Char),
+                            _ => None,
+                        },
+                    }
                 };
                 if let Some(e) = ev {
                     out.push(e);
@@ -641,7 +695,9 @@ mod platform_console {
             if !term_unix::is_stdin_tty() {
                 return None;
             }
-            term_unix::RawModeGuard::enter().map(|g| Self { _inner: g })
+            let inner = term_unix::RawModeGuard::enter()?;
+            term_unix::enable_enhanced_input();
+            Some(Self { _inner: inner })
         }
 
         pub fn wait_or_read(&self, timeout_ms: Option<u32>, out: &mut Vec<InputEvent>) -> bool {
@@ -675,10 +731,25 @@ mod platform_console {
                     UnixKey::CtrlV => InputEvent::CtrlV,
                     UnixKey::CtrlW => InputEvent::CtrlW,
                     UnixKey::CtrlX => InputEvent::CtrlX,
+                    UnixKey::AltV => InputEvent::AltV,
+                    UnixKey::CmdV => InputEvent::CmdV,
+                    UnixKey::CmdC => InputEvent::CmdC,
+                    UnixKey::CmdX => InputEvent::CmdX,
+                    UnixKey::CmdA => InputEvent::CmdA,
+                    UnixKey::CmdZ => InputEvent::CmdZ,
+                    UnixKey::CmdShiftZ => InputEvent::CmdShiftZ,
+                    UnixKey::PasteStart => InputEvent::PasteStart,
+                    UnixKey::PasteEnd => InputEvent::PasteEnd,
                 };
                 out.push(ev);
             }
             true
+        }
+    }
+
+    impl Drop for RawInputGuard {
+        fn drop(&mut self) {
+            term_unix::disable_enhanced_input();
         }
     }
 
@@ -694,7 +765,8 @@ mod platform_console {
 
     pub fn write_gem_core_char(pos: (i16, i16), blink_star: bool, p: crate::theme::Palette) {
         if pos.0 >= 1 && pos.1 >= 1 {
-            term_unix::write_gem_core_char((pos.1 as u16, pos.0 as u16), blink_star, p.gem_core, p.reset);
+            let color = p.gem_core.to_string();
+            term_unix::write_gem_core_char((pos.1 as u16, pos.0 as u16), blink_star, &color, p.reset);
         }
     }
 
@@ -794,6 +866,7 @@ fn print_tui_help(p: Palette) {
     for cmd in SLASH_COMMANDS {
         println!("  {}{:<14}{} {}", p.secondary, cmd.name, p.reset, cmd.desc);
     }
+    println!("{}Shortcuts:{} {}", p.muted, p.reset, paste::platform_shortcut_hint());
 }
 
 /// Favorites helpers (`model.favorites` = up to 3 semicolon-separated `provider:model` entries).
@@ -1131,14 +1204,55 @@ fn build_popup_items(text: &str, dock: &mut DockState<'_>) -> Vec<PopupItem> {
     }
 }
 
+fn is_user_msg(m: &Message) -> bool {
+    matches!(m, Message::User(_) | Message::UserMultimodal { .. })
+}
+
+fn inspect_or_edit_chip(store: &mut PasteStore, chip: &str, p: Palette) -> String {
+    if let Some(body) = store.get_text(chip).map(str::to_string) {
+        let preview = if body.len() > 4000 {
+            let mut cut = 4000;
+            while !body.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            format!("{}... ({} bytes total)", &body[..cut], body.len())
+        } else {
+            body.clone()
+        };
+        print!(
+            "\r\n{}--- Inspect {chip} ({} bytes) ---{}\r\n{}\r\n{}Enter replacement text (blank keeps unchanged):{} ",
+            p.accent,
+            body.len(),
+            p.reset,
+            term_safe(&preview),
+            p.muted,
+            p.reset
+        );
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line).is_ok() {
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if !trimmed.is_empty() && trimmed != "/keep" {
+                store.update_text(chip, trimmed.to_string());
+                return format!("Updated {chip} ({} bytes)", trimmed.len());
+            }
+        }
+        return format!("Kept {chip} unchanged");
+    }
+    store
+        .describe(chip)
+        .unwrap_or_else(|| format!("{chip} (no metadata)"))
+}
+
 fn read_interactive_input(
     dock: &mut DockState<'_>,
     history_inputs: &[String],
     gem_pos: &mut Option<(i16, i16)>,
     blink_star: &mut bool,
+    paste_store: &mut PasteStore,
 ) -> Result<Option<String>, String> {
     let p = dock.palette;
-    let Some(guard) = platform_console::RawInputGuard::enter() else {
+    let Some(first_guard) = platform_console::RawInputGuard::enter() else {
         print!("{}peridot>{} ", p.accent, p.reset);
         let _ = io::stdout().flush();
         let mut line = String::new();
@@ -1148,6 +1262,7 @@ fn read_interactive_input(
         }
         return Ok(Some(line.trim().to_string()));
     };
+    let mut guard = Some(first_guard);
 
     let (width, height) = platform_console::terminal_size();
     let use_bottom = dock.bottom_dock && !p.reset.is_empty() && height >= 12;
@@ -1156,6 +1271,8 @@ fn read_interactive_input(
     let mut popup_dismissed = false;
     let mut ctrl_c_armed = false;
     let mut hist_idx: Option<usize> = None;
+    let mut in_bracketed_paste = false;
+    let mut paste_buf = String::new();
     let mut hint: Option<String> = None;
     let mut drawn_popup_rows: u16 = 0;
 
@@ -1316,7 +1433,7 @@ fn read_interactive_input(
         } else {
             None
         };
-        let got_input = guard.wait_or_read(wait_ms, &mut events);
+        let got_input = guard.as_ref().is_some_and(|g| g.wait_or_read(wait_ms, &mut events));
         if gem_pos.is_some() && (!got_input || std::time::Instant::now() >= next_blink) {
             *blink_star = !*blink_star;
             if let Some(pos) = *gem_pos {
@@ -1337,18 +1454,74 @@ fn read_interactive_input(
                 build_popup_items(&text_now, dock)
             };
 
+            if in_bracketed_paste {
+                match ev {
+                    InputEvent::PasteEnd => {
+                        in_bracketed_paste = false;
+                        ed.snapshot_undo();
+                        if PasteStore::should_chip_text(&paste_buf) {
+                            let (chip, trunc) = paste_store.insert_text(&paste_buf);
+                            ed.insert_str(&chip);
+                            hint = Some(if trunc {
+                                format!("Pasted {chip} (truncated to 2 MiB) — Up to inspect/edit")
+                            } else {
+                                format!("Pasted {chip} — Up to inspect/edit")
+                            });
+                        } else {
+                            ed.insert_str(&paste_buf);
+                        }
+                        paste_buf.clear();
+                        popup_idx = 0;
+                        popup_dismissed = false;
+                        dirty = true;
+                    }
+                    InputEvent::Char(ch) => {
+                        if paste_buf.len() < paste::MAX_PASTED_TEXT_BYTES {
+                            paste_buf.push(ch);
+                        }
+                    }
+                    InputEvent::Enter => {
+                        if paste_buf.len() < paste::MAX_PASTED_TEXT_BYTES {
+                            paste_buf.push('\n');
+                        }
+                    }
+                    InputEvent::Tab => {
+                        if paste_buf.len() < paste::MAX_PASTED_TEXT_BYTES {
+                            paste_buf.push('\t');
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             match ev {
+                InputEvent::PasteStart => {
+                    in_bracketed_paste = true;
+                    paste_buf.clear();
+                }
+                InputEvent::PasteEnd => {}
                 InputEvent::ShiftTab => {
                     *dock.perm = dock.perm.cycle_next();
                     ctrl_c_armed = false;
                     hint = Some(format!("permissions -> {} (access: {})", dock.perm.as_str(), dock.access.as_str()));
                     dirty = true;
                 }
-                InputEvent::CtrlA => {
+                InputEvent::CtrlA | InputEvent::CmdA => {
                     ed.select_all();
                     ctrl_c_armed = false;
                     hint = None;
                     dirty = true;
+                }
+                InputEvent::CmdZ => {
+                    if ed.undo() {
+                        dirty = true;
+                    }
+                }
+                InputEvent::CmdShiftZ => {
+                    if ed.redo() {
+                        dirty = true;
+                    }
                 }
                 InputEvent::CtrlD => {
                     if ed.is_empty() {
@@ -1361,7 +1534,7 @@ fn read_interactive_input(
                         return Ok(None);
                     }
                 }
-                InputEvent::CtrlC => {
+                InputEvent::CtrlC | InputEvent::CmdC => {
                     if ed.selected_all && !ed.is_empty() {
                         let _ = platform_console::set_clipboard_text(&ed.as_string());
                         ed.selected_all = false;
@@ -1389,8 +1562,9 @@ fn read_interactive_input(
                         dirty = true;
                     }
                 }
-                InputEvent::CtrlX => {
+                InputEvent::CtrlX | InputEvent::CmdX => {
                     if !ed.is_empty() {
+                        ed.snapshot_undo();
                         let _ = platform_console::set_clipboard_text(&ed.as_string());
                         ed.clear();
                         popup_idx = 0;
@@ -1400,15 +1574,50 @@ fn read_interactive_input(
                     }
                     ctrl_c_armed = false;
                 }
-                InputEvent::CtrlV => {
-                    if let Some(clip) = platform_console::get_clipboard_text() {
-                        ed.insert_str(&clip);
+                InputEvent::CtrlV | InputEvent::CmdV => {
+                    ed.snapshot_undo();
+                    if let Some(clip) = platform_console::get_clipboard_text().filter(|s| !s.is_empty()) {
+                        if PasteStore::should_chip_text(&clip) {
+                            let (chip, trunc) = paste_store.insert_text(&clip);
+                            ed.insert_str(&chip);
+                            hint = Some(if trunc {
+                                format!("Pasted {chip} (truncated to 2 MiB) — Up to inspect/edit")
+                            } else {
+                                format!("Pasted {chip} — Up to inspect/edit")
+                            });
+                        } else {
+                            ed.insert_str(&clip);
+                            hint = None;
+                        }
                         popup_idx = 0;
                         popup_dismissed = false;
                         dirty = true;
+                    } else if let Some((mime, bytes)) = paste::get_clipboard_image() {
+                        let chip = paste_store.insert_image(&mime, &bytes);
+                        ed.insert_str(&chip);
+                        popup_idx = 0;
+                        popup_dismissed = false;
+                        hint = Some(format!("Attached {chip} ({mime}, {} bytes) — Up to inspect", bytes.len()));
+                        dirty = true;
+                    } else {
+                        hint = Some(paste::platform_shortcut_hint().into());
+                        dirty = true;
                     }
                     ctrl_c_armed = false;
-                    hint = None;
+                }
+                InputEvent::AltV => {
+                    if let Some((mime, bytes)) = paste::get_clipboard_image() {
+                        ed.snapshot_undo();
+                        let chip = paste_store.insert_image(&mime, &bytes);
+                        ed.insert_str(&chip);
+                        popup_idx = 0;
+                        popup_dismissed = false;
+                        hint = Some(format!("Attached {chip} ({mime}, {} bytes) — Up to inspect", bytes.len()));
+                    } else {
+                        hint = Some("No image in clipboard (macOS: pngpaste or screenshot to clipboard)".into());
+                    }
+                    ctrl_c_armed = false;
+                    dirty = true;
                 }
                 InputEvent::CtrlW => {
                     if ed.delete_word_back() {
@@ -1491,6 +1700,15 @@ fn read_interactive_input(
                 InputEvent::Up => {
                     if !matches.is_empty() {
                         popup_idx = if popup_idx == 0 { matches.len() - 1 } else { popup_idx - 1 };
+                        hint = None;
+                    } else if let Some(chip) = paste_store.first_chip_in(&text_now) {
+                        drop(guard.take());
+                        let msg = inspect_or_edit_chip(paste_store, &chip, p);
+                        guard = platform_console::RawInputGuard::enter();
+                        if guard.is_none() {
+                            return Ok(Some(text_now));
+                        }
+                        hint = Some(msg);
                     } else if !history_inputs.is_empty() {
                         let next_i = match hist_idx {
                             None => history_inputs.len() - 1,
@@ -1499,9 +1717,9 @@ fn read_interactive_input(
                         };
                         hist_idx = Some(next_i);
                         ed.set_text(&history_inputs[next_i]);
+                        hint = None;
                     }
                     ctrl_c_armed = false;
-                    hint = None;
                     dirty = true;
                 }
                 InputEvent::Down => {
@@ -1640,7 +1858,7 @@ pub fn safe_compact_split(history: &[Message], keep_tail: usize) -> usize {
         return 0;
     }
     let mut split = history.len().saturating_sub(keep_tail);
-    while split > 0 && !matches!(history[split], Message::User(_)) {
+    while split > 0 && !is_user_msg(&history[split]) {
         split -= 1;
     }
     split
@@ -1649,7 +1867,7 @@ pub fn safe_compact_split(history: &[Message], keep_tail: usize) -> usize {
 /// Compact `history` at `split` while preserving strict User -> Assistant alternation.
 pub fn apply_compaction(history: &mut Vec<Message>, split: usize, summary: &str) {
     let tail = history.split_off(split);
-    let needs_ack = matches!(tail.first(), Some(Message::User(_)));
+    let needs_ack = tail.first().map(is_user_msg).unwrap_or(false);
     history.clear();
     history.push(Message::User(format!("[Compacted session summary]\n{summary}")));
     if needs_ack {
@@ -1847,7 +2065,7 @@ fn interactive_model_menu(
 fn undo_last_exchange(history: &mut Vec<Message>) -> usize {
     let before = history.len();
     while let Some(last) = history.last() {
-        let is_user = matches!(last, Message::User(_));
+        let is_user = is_user_msg(last);
         history.pop();
         if is_user {
             break;
@@ -1950,7 +2168,7 @@ fn format_context_report(
         .iter()
         .rev()
         .find_map(|m| match m {
-            Message::User(s) => Some(s.as_str()),
+            Message::User(s) | Message::UserMultimodal { text: s, .. } => Some(s.as_str()),
             _ => None,
         })
         .unwrap_or("");
@@ -2141,12 +2359,16 @@ fn export_history_json(history: &[Message]) -> String {
     pjson::dumps(&arr)
 }
 
-fn persist_theme(cfg: &mut BTreeMap<String, String>, theme: ThemeKind, p: Palette) {
-    cfg.insert("ui.theme".into(), theme.name().into());
+fn persist_theme(cfg: &mut BTreeMap<String, String>, theme_name: &str, p: Palette) {
+    cfg.insert("ui.theme".into(), theme_name.into());
+    let swatch = ThemeKind::from_name(theme_name)
+        .map(ThemeKind::swatch)
+        .unwrap_or_else(|| format!("{}■{} {}●{}", p.accent, p.reset, p.secondary, p.reset));
     if let Err(e) = home::write_config(cfg) {
         println!("{}[warn]{} could not save theme: {}", p.error, p.reset, term_safe(&e));
     } else {
-        println!("{}[theme]{} {} {} (saved)", p.accent, p.reset, theme.name(), theme.swatch());
+        let mode = if p.is_light { "light" } else { "dark" };
+        println!("{}[theme]{} {theme_name} ({mode}) {swatch} (saved)", p.accent, p.reset);
     }
 }
 
@@ -2214,6 +2436,30 @@ struct TurnCtx<'a> {
 
 fn execute_agent_turn(
     prompt_text: &str,
+    tc: &TurnCtx<'_>,
+    runtime: &mut ActiveRuntime,
+    history: &mut Vec<Message>,
+    session: &mut Option<agent::session::Session>,
+    session_tool_calls: &mut usize,
+    next_compact_hint_at: &mut usize,
+    usage_tracker: &mut UsageTracker,
+) {
+    execute_agent_turn_with_images(
+        prompt_text,
+        &[],
+        tc,
+        runtime,
+        history,
+        session,
+        session_tool_calls,
+        next_compact_hint_at,
+        usage_tracker,
+    );
+}
+
+fn execute_agent_turn_with_images(
+    prompt_text: &str,
+    images: &[llm::ImagePart],
     tc: &TurnCtx<'_>,
     runtime: &mut ActiveRuntime,
     history: &mut Vec<Message>,
@@ -2364,7 +2610,14 @@ fn execute_agent_turn(
     tool_list.extend(crate::mcp_tool_specs(tc.mcp_manager));
 
     let hist_before = history.len();
-    let prompt_msg = Message::User(prompt_text.to_string());
+    let prompt_msg = if images.is_empty() {
+        Message::User(prompt_text.to_string())
+    } else {
+        Message::UserMultimodal {
+            text: prompt_text.to_string(),
+            images: images.to_vec(),
+        }
+    };
     history.push(prompt_msg.clone());
 
     let ws_exts_owned = crate::collect_workspace_exts(tc.canon_root);
@@ -2557,11 +2810,10 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
     let mut cfg = crate::load_config();
     let get = |cfg: &BTreeMap<String, String>, k: &str| cfg.get(k).cloned();
 
-    let mut theme = get(&cfg, "ui.theme")
+    let (mut theme_name, mut p) = get(&cfg, "ui.theme")
         .as_deref()
-        .and_then(ThemeKind::from_name)
-        .unwrap_or(ThemeKind::Peridot);
-    let mut p = theme.active_palette();
+        .and_then(theme::resolve_active_palette)
+        .unwrap_or_else(|| ("peridot".to_string(), ThemeKind::Peridot.active_palette()));
     let mut no_blink = theme::reduced_motion(&cfg);
     let mut bottom_dock = !get(&cfg, "ui.input_position")
         .as_deref()
@@ -2667,7 +2919,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
 
     let mut gem_pos = print_banner(
         p,
-        theme.name(),
+        &theme_name,
         &runtime.provider_name,
         &model_display,
         perm,
@@ -2718,6 +2970,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
         .unwrap_or_else(agent::session::mint_id);
 
     let mut blink_star = false;
+    let mut paste_store = PasteStore::new();
     loop {
         let (_, cur_h) = platform_console::terminal_size();
         scroll_guard.sync(bottom_dock && setup::is_stdin_tty() && !p.reset.is_empty(), cur_h);
@@ -2736,18 +2989,19 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
             model_cache: &mut model_cache,
         };
         let mut active_gem = if no_blink { None } else { gem_pos };
-        let Some(input) = read_interactive_input(&mut dock, &prompt_history, &mut active_gem, &mut blink_star)? else {
+        let Some(raw_input) = read_interactive_input(&mut dock, &prompt_history, &mut active_gem, &mut blink_star, &mut paste_store)? else {
             break;
         };
         if !no_blink {
             gem_pos = active_gem;
         }
-        if input.is_empty() {
+        if raw_input.is_empty() {
             continue;
         }
-        if prompt_history.last().map(String::as_str) != Some(input.as_str()) {
-            prompt_history.push(input.clone());
+        if prompt_history.last().map(String::as_str) != Some(raw_input.as_str()) {
+            prompt_history.push(raw_input.clone());
         }
+        let input = raw_input;
         if is_exit_command(&input) {
             break;
         }
@@ -2853,18 +3107,24 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                     }
                 }
                 "/export" => {
-                    let json = export_history_json(&history);
-                    if let Some(dest) = arg1 {
+                    let is_html = arg1 == Some("--html");
+                    let dest_opt = if is_html { arg2 } else { arg1 };
+                    let payload = if is_html {
+                        paste::export_history_html(&history)
+                    } else {
+                        export_history_json(&history)
+                    };
+                    if let Some(dest) = dest_opt {
                         let out_path = canon_root.join(dest);
                         if !pmem::root::path_is_under(&out_path, &canon_root) {
                             println!("{}[error]{} export path must stay inside workspace", p.error, p.reset);
-                        } else if let Err(e) = tools::write_atomic(&out_path, json.as_bytes()) {
+                        } else if let Err(e) = tools::write_atomic(&out_path, payload.as_bytes()) {
                             println!("{}[error]{} {e}", p.error, p.reset);
                         } else {
                             println!("{}[export]{} wrote {}", p.accent, p.reset, tools::show(&out_path));
                         }
                     } else {
-                        println!("{json}");
+                        println!("{payload}");
                     }
                 }
                 "/context" => {
@@ -3015,22 +3275,39 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                     }
                 },
                 "/theme" => match arg1 {
-                    Some(name) => match ThemeKind::from_name(name) {
-                        Some(t) => {
-                            theme = t;
-                            p = theme.active_palette();
-                            persist_theme(&mut cfg, theme, p);
+                    Some("custom") => match theme::prompt_custom_theme() {
+                        Ok((ct, pal, path)) => {
+                            theme_name = ct.name;
+                            p = pal;
+                            persist_theme(&mut cfg, &theme_name, p);
+                            println!("{}[theme]{} saved to {}", p.muted, p.reset, path.display());
                         }
-                        None => println!("{}unknown theme '{name}' (use: peridot | uncoalesced | obsidian | amber | phosphor){}", p.error, p.reset),
+                        Err(e) => println!("{}[theme]{} {}", p.error, p.reset, term_safe(&e)),
+                    },
+                    Some(name) => match theme::resolve_active_palette(name) {
+                        Some((resolved, pal)) => {
+                            theme_name = resolved;
+                            p = pal;
+                            persist_theme(&mut cfg, &theme_name, p);
+                        }
+                        None => println!("{}unknown theme '{name}' (use: peridot | uncoalesced | obsidian | amber | phosphor | sandy-shores | custom){}", p.error, p.reset),
                     },
                     None => {
-                        let choices = setup::theme_choices(theme.name());
-                        let def_i = ThemeKind::all().iter().position(|&t| t == theme).unwrap_or(0);
+                        let choices = setup::theme_choices(&theme_name);
+                        let def_i = choices.iter().position(|c| c.id == theme_name).unwrap_or(0);
                         if let Some(idx) = setup::pick_one("Select terminal theme:", &choices, def_i) {
-                            if let Some(t) = ThemeKind::from_name(&choices[idx].id) {
-                                theme = t;
-                                p = theme.active_palette();
-                                persist_theme(&mut cfg, theme, p);
+                            let picked = &choices[idx].id;
+                            if picked == "+custom" {
+                                if let Ok((ct, pal, path)) = theme::prompt_custom_theme() {
+                                    theme_name = ct.name;
+                                    p = pal;
+                                    persist_theme(&mut cfg, &theme_name, p);
+                                    println!("{}[theme]{} saved to {}", p.muted, p.reset, path.display());
+                                }
+                            } else if let Some((resolved, pal)) = theme::resolve_active_palette(picked) {
+                                theme_name = resolved;
+                                p = pal;
+                                persist_theme(&mut cfg, &theme_name, p);
                             }
                         }
                     }
@@ -3305,9 +3582,9 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         cfg = crate::load_config();
                         let np = get(&cfg, "defaults.provider").unwrap_or_else(|| runtime.provider_name.clone());
                         let nm = get(&cfg, "defaults.model");
-                        if let Some(t) = get(&cfg, "ui.theme").as_deref().and_then(ThemeKind::from_name) {
-                            theme = t;
-                            p = theme.active_palette();
+                        if let Some((resolved, pal)) = get(&cfg, "ui.theme").as_deref().and_then(theme::resolve_active_palette) {
+                            theme_name = resolved;
+                            p = pal;
                         }
                         no_blink = theme::reduced_motion(&cfg);
                         bottom_dock = !get(&cfg, "ui.input_position")
@@ -3340,7 +3617,10 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                     bottom_dock = !get(&cfg, "ui.input_position")
                         .as_deref()
                         .is_some_and(|v| v.eq_ignore_ascii_case("inline"));
-                    p = theme.active_palette();
+                    if let Some((resolved, pal)) = theme::resolve_active_palette(&theme_name) {
+                        theme_name = resolved;
+                        p = pal;
+                    }
                     mem_cfg = crate::load_memory_config(&cfg);
                     docs = if on_cfg(&cfg, "agent.agents_md") { agent::project_docs_multi(&attached_roots) } else { String::new() };
                     heart = agent::learning::load_heart(Some(&home::prdt_home()));
@@ -3658,7 +3938,9 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
             mcp_manager: mcp_manager.as_ref(),
             palette: p,
         };
-        execute_agent_turn(&input, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
+        let (expanded_input, pasted_images) = paste_store.expand(&input);
+        paste_store.clear();
+        execute_agent_turn_with_images(&expanded_input, &pasted_images, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
         if cfg!(not(windows)) {
             gem_pos = None;
         }

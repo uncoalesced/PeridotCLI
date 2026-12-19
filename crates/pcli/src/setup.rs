@@ -641,7 +641,7 @@ pub fn occupation_choices() -> Vec<Choice> {
 }
 
 pub fn theme_choices(active: &str) -> Vec<Choice> {
-    theme::ThemeKind::all()
+    let mut list: Vec<Choice> = theme::ThemeKind::all()
         .iter()
         .map(|t| {
             let tag = if t.name() == active { "  <- active" } else { "" };
@@ -651,7 +651,21 @@ pub fn theme_choices(active: &str) -> Vec<Choice> {
                 &format!("{}{tag}", t.description()),
             )
         })
-        .collect()
+        .collect();
+    for custom in theme::list_custom_themes() {
+        let tag = if custom == active { "  <- active" } else { "" };
+        list.push(Choice::new(
+            &custom,
+            &format!("{custom}  [custom]"),
+            &format!("Saved custom 5-hex theme{tag}"),
+        ));
+    }
+    list.push(Choice::new(
+        "+custom",
+        "+ custom",
+        "Create a new 5-hex custom theme saved to ~/.prdt/themes/",
+    ));
+    list
 }
 
 fn write_user_profile(path: &Path) -> Result<(), String> {

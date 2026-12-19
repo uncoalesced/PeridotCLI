@@ -32,6 +32,26 @@ pub fn build_body(req: &ChatRequest, model: &str) -> Value {
     for m in &req.messages {
         match m {
             Message::User(t) => msgs.push(obj([("role", "user".into()), ("content", t.as_str().into())])),
+            Message::UserMultimodal { text, images } => {
+                let mut blocks = Vec::new();
+                for img in images {
+                    blocks.push(obj([
+                        ("type", "image".into()),
+                        (
+                            "source",
+                            obj([
+                                ("type", "base64".into()),
+                                ("media_type", img.mime.as_str().into()),
+                                ("data", img.data_b64.as_str().into()),
+                            ]),
+                        ),
+                    ]));
+                }
+                if !text.is_empty() {
+                    blocks.push(obj([("type", "text".into()), ("text", text.as_str().into())]));
+                }
+                msgs.push(obj([("role", "user".into()), ("content", Value::Arr(blocks))]));
+            }
             Message::Assistant { text, tool_calls, raw } => {
                 let content = match raw {
                     Some(r) => r.clone(),

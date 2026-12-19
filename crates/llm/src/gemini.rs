@@ -41,6 +41,22 @@ pub fn build_body(model: &str, req: &ChatRequest) -> Value {
     for m in &req.messages {
         match m {
             Message::User(t) => contents.push(obj([("role", "user".into()), ("parts", Value::Arr(vec![text_part(t)]))])),
+            Message::UserMultimodal { text, images } => {
+                let mut parts = Vec::new();
+                if !text.is_empty() {
+                    parts.push(text_part(text));
+                }
+                for img in images {
+                    parts.push(obj([(
+                        "inlineData",
+                        obj([
+                            ("mimeType", img.mime.as_str().into()),
+                            ("data", img.data_b64.as_str().into()),
+                        ]),
+                    )]));
+                }
+                contents.push(obj([("role", "user".into()), ("parts", Value::Arr(parts))]));
+            }
             Message::Assistant { text, tool_calls, raw } => {
                 let parts = match raw {
                     Some(r) => r.clone(),

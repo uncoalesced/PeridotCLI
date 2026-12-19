@@ -58,6 +58,10 @@ pub fn plugins_dir() -> PathBuf {
     prdt_home().join("plugins")
 }
 
+pub fn themes_dir() -> PathBuf {
+    prdt_home().join("themes")
+}
+
 pub fn memory_dir() -> PathBuf {
     prdt_home().join("memory")
 }

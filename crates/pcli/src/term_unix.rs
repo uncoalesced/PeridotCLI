@@ -30,6 +30,15 @@ pub enum UnixKey {
     CtrlV,
     CtrlW,
     CtrlX,
+    AltV,
+    CmdV,
+    CmdC,
+    CmdX,
+    CmdA,
+    CmdZ,
+    CmdShiftZ,
+    PasteStart,
+    PasteEnd,
 }
 
 /// Decode one key event from a raw terminal byte slice; returns `(key, bytes_consumed)`.
@@ -55,12 +64,15 @@ pub fn decode_key_bytes(buf: &[u8]) -> Option<(UnixKey, usize)> {
             if buf.len() == 1 {
                 return Some((UnixKey::Esc, 1));
             }
-            // macOS Option+Left / Option+Right (Meta-b / Meta-f)
+            // macOS Option+Left / Option+Right (Meta-b / Meta-f) and Alt/Option+V
             if buf[1] == b'b' {
                 return Some((UnixKey::WordLeft, 2));
             }
             if buf[1] == b'f' {
                 return Some((UnixKey::WordRight, 2));
+            }
+            if buf[1] == b'v' || buf[1] == b'V' {
+                return Some((UnixKey::AltV, 2));
             }
             if buf[1] == b'O' && buf.len() >= 3 {
                 return match buf[2] {
@@ -74,9 +86,12 @@ pub fn decode_key_bytes(buf: &[u8]) -> Option<(UnixKey, usize)> {
                 };
             }
             if buf[1] == b'[' {
-                // Bracketed paste start/end markers: skip sequence cleanly so paste text flows through.
-                if buf.starts_with(b"\x1b[200~") || buf.starts_with(b"\x1b[201~") {
-                    return decode_key_bytes(&buf[6..]).map(|(k, n)| (k, n + 6));
+                // Bracketed paste start/end markers emitted cleanly for chip capture.
+                if buf.starts_with(b"\x1b[200~") {
+                    return Some((UnixKey::PasteStart, 6));
+                }
+                if buf.starts_with(b"\x1b[201~") {
+                    return Some((UnixKey::PasteEnd, 6));
                 }
                 if buf.len() >= 3 {
                     match buf[2] {
@@ -103,8 +118,15 @@ pub fn decode_key_bytes(buf: &[u8]) -> Option<(UnixKey, usize)> {
                         b"3~" => Some(UnixKey::Delete),
                         b"1;5D" | b"5D" | b"1;3D" => Some(UnixKey::WordLeft),
                         b"1;5C" | b"5C" | b"1;3C" => Some(UnixKey::WordRight),
-                        b"1;5H" => Some(UnixKey::Home),
-                        b"1;5F" => Some(UnixKey::End),
+                        b"1;5H" | b"1;9D" => Some(UnixKey::Home),
+                        b"1;5F" | b"1;9C" => Some(UnixKey::End),
+                        b"118;3u" | b"86;3u" => Some(UnixKey::AltV),
+                        b"118;9u" | b"86;9u" => Some(UnixKey::CmdV),
+                        b"99;9u" | b"67;9u" => Some(UnixKey::CmdC),
+                        b"120;9u" | b"88;9u" => Some(UnixKey::CmdX),
+                        b"97;9u" | b"65;9u" => Some(UnixKey::CmdA),
+                        b"122;9u" => Some(UnixKey::CmdZ),
+                        b"122;10u" | b"90;10u" => Some(UnixKey::CmdShiftZ),
                         _ => None,
                     };
                     if let Some(k) = key {
@@ -676,6 +698,97 @@ mod imp {
         }
         YANK_CLIPBOARD.lock().ok().and_then(|g| g.clone())
     }
+
+    pub fn enable_enhanced_input() {
+        print!("\x1b[?2004h\x1b[>1u");
+        let _ = io::stdout().flush();
+    }
+
+    pub fn disable_enhanced_input() {
+        print!("\x1b[<u\x1b[?2004l");
+        let _ = io::stdout().flush();
+    }
+
+    fn read_bytes_from(cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
+        let out = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if out.status.success() && !out.stdout.is_empty() && out.stdout.len() <= 16 * 1024 * 1024 {
+            Some(out.stdout)
+        } else {
+            None
+        }
+    }
+
+    /// Zero-dependency POSIX/macOS clipboard image reader (`(mime, raw_bytes)`).
+    pub fn get_clipboard_image() -> Option<(String, Vec<u8>)> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(bytes) = read_bytes_from("pngpaste", &["-"]) {
+                return Some(("image/png".into(), bytes));
+            }
+            // Fallback: check if clipboard holds a Finder file URL to an image
+            if let Some(path_str) = read_from("osascript", &["-e", "POSIX path of (the clipboard as «class furl»)"]) {
+                let p = std::path::Path::new(path_str.trim());
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                let mime = match ext.as_str() {
+                    "png" => Some("image/png"),
+                    "jpg" | "jpeg" => Some("image/jpeg"),
+                    "webp" => Some("image/webp"),
+                    "gif" => Some("image/gif"),
+                    _ => None,
+                };
+                if let Some(m) = mime {
+                    if let Ok(meta) = std::fs::metadata(p) {
+                        if meta.len() > 0 && meta.len() <= 16 * 1024 * 1024 {
+                            if let Ok(bytes) = std::fs::read(p) {
+                                return Some((m.into(), bytes));
+                            }
+                        }
+                    }
+                }
+            }
+            // Fallback: ask osascript to write clipboard PNGf to a temp path and read it back
+            let tmp = std::env::temp_dir().join(format!("peridot_clip_{}.png", std::process::id()));
+            let script = format!(
+                "set f to open for access POSIX file \"{}\" with write permission\n\
+                 set eof of f to 0\n\
+                 try\nwrite (the clipboard as «class PNGf») to f\nclose access f\non error\nclose access f\nerror \"no png\"\nend try",
+                tmp.display()
+            );
+            let ok = Command::new("osascript")
+                .args(["-e", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                let data = std::fs::read(&tmp).ok().filter(|b| !b.is_empty());
+                let _ = std::fs::remove_file(&tmp);
+                if let Some(bytes) = data {
+                    return Some(("image/png".into(), bytes));
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                if let Some(bytes) = read_bytes_from("wl-paste", &["--type", "image/png"]) {
+                    return Some(("image/png".into(), bytes));
+                }
+            }
+            if let Some(bytes) = read_bytes_from("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]) {
+                return Some(("image/png".into(), bytes));
+            }
+        }
+        None
+    }
 }
 
 #[cfg(unix)]
@@ -697,7 +810,15 @@ mod tests {
         assert_eq!(decode_key_bytes(b"\x1b[1;5D"), Some((UnixKey::WordLeft, 6)));
         assert_eq!(decode_key_bytes(b"\x1bb"), Some((UnixKey::WordLeft, 2)));
         assert_eq!(decode_key_bytes(b"\x1bf"), Some((UnixKey::WordRight, 2)));
-        assert_eq!(decode_key_bytes(b"\x1b[200~a"), Some((UnixKey::Char('a'), 7)));
+        assert_eq!(decode_key_bytes(b"\x1bv"), Some((UnixKey::AltV, 2)));
+        assert_eq!(decode_key_bytes(b"\x1b[118;9u"), Some((UnixKey::CmdV, 8)));
+        assert_eq!(decode_key_bytes(b"\x1b[99;9u"), Some((UnixKey::CmdC, 7)));
+        assert_eq!(decode_key_bytes(b"\x1b[120;9u"), Some((UnixKey::CmdX, 8)));
+        assert_eq!(decode_key_bytes(b"\x1b[97;9u"), Some((UnixKey::CmdA, 7)));
+        assert_eq!(decode_key_bytes(b"\x1b[122;9u"), Some((UnixKey::CmdZ, 8)));
+        assert_eq!(decode_key_bytes(b"\x1b[122;10u"), Some((UnixKey::CmdShiftZ, 9)));
+        assert_eq!(decode_key_bytes(b"\x1b[200~a"), Some((UnixKey::PasteStart, 6)));
+        assert_eq!(decode_key_bytes(b"\x1b[201~"), Some((UnixKey::PasteEnd, 6)));
         assert_eq!(decode_key_bytes("●".as_bytes()), Some((UnixKey::Char('●'), 3)));
     }
 }
