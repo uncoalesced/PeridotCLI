@@ -2154,10 +2154,43 @@ fn execute_agent_turn(
         agent::Event::Usage { input, output, cached_input, .. } => {
             usage_tracker.record(*input, *output, *cached_input);
         }
+        agent::Event::Verify { state, checks } => {
+            let passed = checks
+                .iter()
+                .filter(|c| !c.skipped && !c.timed_out && c.exit_code == Some(0))
+                .count();
+            let failed = checks
+                .iter()
+                .filter(|c| !c.skipped && (c.timed_out || c.exit_code != Some(0)))
+                .count();
+            let skipped = checks.iter().filter(|c| c.skipped).count();
+            let col = match state.as_str() {
+                "VERIFIED" => p.accent,
+                "FAILED" => p.error,
+                _ => p.secondary,
+            };
+            eprintln!(
+                "  {}│{} {}[verify]{} {} (pass={} fail={} skip={})",
+                p.secondary,
+                p.reset,
+                col,
+                p.reset,
+                term_safe(state),
+                passed,
+                failed,
+                skipped
+            );
+        }
         agent::Event::Final(_) => {}
     };
 
-    match agent::run(provider.as_ref(), &ctx, req, tc.opts.max_turns, &mut on_event, &mut save) {
+    let mut verify_cfg = agent::verify::VerifyConfig::from_config(tc.cfg);
+    verify_cfg.enabled |= tc.opts.verify;
+    let run_opts = agent::RunOptions {
+        verify: verify_cfg.enabled.then_some(verify_cfg),
+        interactive_verify_approve: true,
+    };
+    match agent::run_with_options(provider.as_ref(), &ctx, req, tc.opts.max_turns, &run_opts, &mut on_event, &mut save) {
         Ok(reply) => {
             println!("\n{}{}{}\n", p.text, term_safe(&reply), p.reset);
             if *session_tool_calls >= *next_compact_hint_at {
