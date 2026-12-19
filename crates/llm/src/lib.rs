@@ -81,12 +81,39 @@ pub struct ChatRequest {
     pub thinking: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cached_input: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatResponse {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub stop: Stop,
     pub raw: Option<Value>,
+    pub usage: Option<Usage>,
+}
+
+pub(crate) fn opt_u64(v: Option<&Value>) -> Option<u64> {
+    v.and_then(|x| x.as_int()).and_then(|n| u64::try_from(n).ok())
+}
+
+pub(crate) fn build_usage(
+    input: Option<u64>,
+    output: Option<u64>,
+    cached_input: Option<u64>,
+) -> Option<Usage> {
+    if input.is_none() && output.is_none() {
+        return None;
+    }
+    Some(Usage {
+        input: input.unwrap_or(0),
+        output: output.unwrap_or(0),
+        cached_input,
+    })
 }
 
 impl ChatResponse {

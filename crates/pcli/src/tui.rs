@@ -1889,6 +1889,27 @@ fn on_cfg(cfg: &BTreeMap<String, String>, k: &str) -> bool {
     cfg.get(k).map(|v| v != "false").unwrap_or(true)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct UsageTracker {
+    last_turn: Option<llm::Usage>,
+    total_input: u64,
+    total_output: u64,
+    total_cached: u64,
+}
+
+impl UsageTracker {
+    fn record(&mut self, input: u64, output: u64, cached_input: Option<u64>) {
+        self.last_turn = Some(llm::Usage { input, output, cached_input });
+        self.total_input = self.total_input.saturating_add(input);
+        self.total_output = self.total_output.saturating_add(output);
+        self.total_cached = self.total_cached.saturating_add(cached_input.unwrap_or(0));
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 struct TurnCtx<'a> {
     canon_root: &'a Path,
     scratch: &'a Path,
@@ -1918,6 +1939,7 @@ fn execute_agent_turn(
     session: &mut Option<agent::session::Session>,
     session_tool_calls: &mut usize,
     next_compact_hint_at: &mut usize,
+    usage_tracker: &mut UsageTracker,
 ) {
     let p = tc.palette;
     if runtime.provider.is_none() {
@@ -2048,6 +2070,9 @@ fn execute_agent_turn(
         }
         agent::Event::ToolResult { .. } => {
             pending_skill_read = None;
+        }
+        agent::Event::Usage { input, output, cached_input, .. } => {
+            usage_tracker.record(*input, *output, *cached_input);
         }
         agent::Event::Final(_) => {}
     };
@@ -2216,6 +2241,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
     let mut prompt_history: Vec<String> = Vec::new();
     let mut session_tool_calls: usize = 0;
     let mut next_compact_hint_at: usize = 30;
+    let mut usage_tracker = UsageTracker::default();
     if let (Some(dir), Some(spec)) = (&sessions_dir, &opts.resume) {
         match agent::session::Session::open(dir, spec, &runtime.kind) {
             Ok((s, h)) => {
@@ -2276,6 +2302,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                     session = None;
                     session_tool_calls = 0;
                     next_compact_hint_at = 30;
+                    usage_tracker.reset();
                     println!("{}[session]{} started fresh session", p.muted, p.reset);
                 }
                 "/undo" => {
@@ -2762,7 +2789,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         sessions_dir: sessions_dir.as_ref(),
                         palette: p,
                     };
-                    execute_agent_turn(&review_prompt, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at);
+                    execute_agent_turn(&review_prompt, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
                     if cfg!(not(windows)) {
                         gem_pos = None;
                     }
@@ -2789,7 +2816,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         sessions_dir: sessions_dir.as_ref(),
                         palette: p,
                     };
-                    execute_agent_turn(&lp, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at);
+                    execute_agent_turn(&lp, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
                     discovered_skills = load_skills(&cfg);
                     if cfg!(not(windows)) {
                         gem_pos = None;
@@ -2817,7 +2844,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         sessions_dir: sessions_dir.as_ref(),
                         palette: p,
                     };
-                    execute_agent_turn(&rp, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at);
+                    execute_agent_turn(&rp, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
                     mind_snap = agent::learning::PersonaStore::from_prdt_home(&home::prdt_home()).load_mind_snapshot();
                     discovered_skills = load_skills(&cfg);
                     if cfg!(not(windows)) {
@@ -2847,7 +2874,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         sessions_dir: sessions_dir.as_ref(),
                         palette: p,
                     };
-                    execute_agent_turn(&ep, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at);
+                    execute_agent_turn(&ep, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
                     discovered_skills = load_skills(&cfg);
                     if cfg!(not(windows)) {
                         gem_pos = None;
@@ -2945,7 +2972,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
             sessions_dir: sessions_dir.as_ref(),
             palette: p,
         };
-        execute_agent_turn(&input, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at);
+        execute_agent_turn(&input, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
         if cfg!(not(windows)) {
             gem_pos = None;
         }

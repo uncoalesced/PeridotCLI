@@ -4,7 +4,7 @@
 //! Not yet checked live: error JSON shape, and whether functionResponse belongs in a "user"
 //! turn (the docs disagree; "user" is used here).
 
-use crate::{api_error, check_model, http, parse_body, ChatRequest, ChatResponse, LlmError, Message, Provider, Stop, ToolCall};
+use crate::{api_error, build_usage, check_model, http, opt_u64, parse_body, ChatRequest, ChatResponse, LlmError, Message, Provider, Stop, ToolCall};
 use pjson::{obj, Value};
 
 pub struct Gemini {
@@ -149,7 +149,14 @@ pub fn parse_reply(v: &Value) -> Result<ChatResponse, String> {
         Some("MAX_TOKENS") => Stop::MaxTokens,
         Some(other) => Stop::Other(other.to_string()),
     };
-    Ok(ChatResponse { text, tool_calls, stop, raw: Some(Value::Arr(parts)) })
+    let usage = v.get("usageMetadata").and_then(|u| {
+        build_usage(
+            opt_u64(u.get("promptTokenCount")),
+            opt_u64(u.get("candidatesTokenCount")),
+            opt_u64(u.get("cachedContentTokenCount")),
+        )
+    });
+    Ok(ChatResponse { text, tool_calls, stop, raw: Some(Value::Arr(parts)), usage })
 }
 
 impl Provider for Gemini {
@@ -264,5 +271,26 @@ mod tests {
                 .as_str(),
             Some("HIGH")
         );
+    }
+
+    #[test]
+    fn usage_parsing_handles_present_missing_and_negative() {
+        let with_usage = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":300,"candidatesTokenCount":60,"cachedContentTokenCount":100}}"#;
+        let (url, h) = mock::serve_once(200, with_usage);
+        let r = Gemini::new(&url, "gemini-4-hydrogen", KEY.into()).unwrap().chat(&req()).unwrap();
+        h.join().unwrap();
+        assert_eq!(r.usage, Some(crate::Usage { input: 300, output: 60, cached_input: Some(100) }));
+
+        let without_usage = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#;
+        let (url, h) = mock::serve_once(200, without_usage);
+        let r2 = Gemini::new(&url, "gemini-4-hydrogen", KEY.into()).unwrap().chat(&req()).unwrap();
+        h.join().unwrap();
+        assert_eq!(r2.usage, None);
+
+        let neg_usage = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":-1,"candidatesTokenCount":-2,"cachedContentTokenCount":-3}}"#;
+        let (url, h) = mock::serve_once(200, neg_usage);
+        let r3 = Gemini::new(&url, "gemini-4-hydrogen", KEY.into()).unwrap().chat(&req()).unwrap();
+        h.join().unwrap();
+        assert_eq!(r3.usage, None);
     }
 }
