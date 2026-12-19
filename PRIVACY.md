@@ -1,8 +1,8 @@
 # Privacy Policy
 
-**Effective date:** December 11, 2026  
+**Effective date:** December 18, 2026  
 **Project:** Peridot CLI (`peridot`, `prdt`, `pmem-mcp`)  
-**Maintainer:** `uncoalesced` (`uncoalesced@gmail.com`)
+**Maintainer:** `uncoalesced` (`mail@uncoalesced.com`)
 
 ## 1. Plain Summary
 
@@ -63,9 +63,9 @@ Peridot separates credentials and secrets from persistent storage, prompts, and 
 
 - **No plaintext keys in config or memory files:** `home::write_config` (`crates/pcli/src/home.rs`) refuses config keys matching `*api_key*`, `*secret*`, or `*token*` (aside from numeric limits `max_tokens` and `small_bypass_tokens`). `PersonaStore::mutate` (`crates/agent/src/learning.rs`) and `install_skills_from_github` (`crates/pcli/src/setup.rs`) reject strings matching key formats (`sk-`, `sk-ant-`, `nvapi-`, `AIza`, `ghp_`, `github_pat_`, `-----BEGIN `, `Bearer `).
 - **Masked key input:** During `peridot setup`, secret prompts turn terminal echo off (`ENABLE_ECHO_INPUT` on Windows, `termios` `ECHO` on Unix).
-- **Subprocess scrubbing:** Every `bash` tool call removes `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY`, `NIM_API_KEY`, plus any custom `env_key` defined in `config.toml` before spawning the child shell.
-- **Secret file protection (`[tools] protect_secrets = true`):** `tools::is_secret_file` gates reads, edits, `grep`, and `.pmd` anchors targeting `.env`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.keystore`, `*.jks`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.netrc`, `_netrc`, `.npmrc`, `.pypirc`, `credentials`, `credentials.json`, and `.git-credentials` (normalizing Windows Alternate Data Streams like `x.pem::$DATA` and trailing dots).
-- **Error redaction:** `llm::redact` masks active API keys (`len >= 4`) in error messages, `Display`, and `Debug` output before anything prints to terminal or logs.
+- **Subprocess scrubbing:** Every `bash`, `verify`, `lsp`, and `mcp` child process removes `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY`, `NIM_API_KEY`, plus any custom `env_key` defined in `config.toml` before spawning (even if listed in `pass_env`).
+- **Secret file protection (`[tools] protect_secrets = true`):** `tools::is_secret_file` gates reads, edits, `grep`, reversible file checkpoints, and `.pmd` anchors targeting `.env`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.keystore`, `*.jks`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.netrc`, `_netrc`, `.npmrc`, `.pypirc`, `credentials`, `credentials.json`, and `.git-credentials` (normalizing Windows Alternate Data Streams like `x.pem::$DATA` and trailing dots).
+- **Redacted flight recorder & error scrubbing:** `llm::redact`, `redact_secret_shapes`, and `redact_with_env_secrets` mask API keys and token-shaped secrets in error messages, `Display`/`Debug` output, `<data_dir>/traces/*.trace.jsonl` entries, and `peridot trace --export`.
 
 ---
 
@@ -96,10 +96,13 @@ All persistent Peridot state lives inside two user-visible locations:
    - `USER.md`: Optional user role/preferences (`1,400` chars in learning store, `4 KB` prompt cap).
    - `memories/MIND.md`: Cross-project instincts (`2,200` char cap).
    - `skills/` and `skills/.usage.json`: User and agent skills plus local usage counters.
+   - `plugins/`: Local plugin manifests (`<plugins_dir>/<name>/plugin.json`); disabled by default unless `[plugins.<name>] enabled = true` in `config.toml`, with plugin MCP servers always requiring `Ask` approval.
+   - `checkpoints/<id>/`: Local reversible file snapshots written by `write`/`edit` (secret files matching `is_secret_file` are recorded as `secret_skipped` without copying file contents).
+   - `traces/<run-id>.trace.jsonl`: Opt-in (`[trace] enabled = false` default) local flight recorder trace files stored outside `sessions/`, redacted for secret shapes and `ctx.secret_vars` on write and export.
    - `sessions/*.jsonl`: Local conversation logs (`Disable with [sessions] enabled = false`).
    - `trusted_workspaces.txt`: List of directories you trusted.
 2. **Per-Repository State (`<repo>/.peridot/`):**
-   - `.peridot/memory/`: Symbol graph, BM25 index, `.pmd` summaries, and ledger.
+   - `.peridot/memory/`: Symbol graph, BM25 index, `.pmd` summaries, `facts.jsonl`, `ledger.txt`, and `history.jsonl` provenance log.
    - `.peridot/ensure-gitignore.sh` & `.peridot/.gitignore_done`: Created on first `pmem` initialization to append `.peridot/` once at the bottom of your repository's `.gitignore` so local indexes are not committed accidentally.
 
 ### Inspecting, Exporting, or Deleting Your Data
@@ -116,5 +119,5 @@ All persistent Peridot state lives inside two user-visible locations:
 Questions, bug reports, or privacy audit requests about Peridot CLI can be sent to:
 
 ```text
-uncoalesced@gmail.com
+mail@uncoalesced.com
 ```
