@@ -24,6 +24,7 @@ pub mod media;
 pub mod rea;
 pub mod sha256;
 pub mod win_job;
+pub mod wire;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -252,6 +253,13 @@ pub fn decide_combined(
     if matches!(tool, "plan" | "recall" | "local_model" | "delegate" | "session_search" | "discover_tools" | "subagent") {
         return Allow;
     }
+    if matches!(tool, "wire_search" | "wire_read" | "wire_cite" | "wire_run" | "wire_feed") {
+        return if perm == PermissionMode::Manual || access == AccessLevel::Strict {
+            Ask
+        } else {
+            Allow
+        };
+    }
     if matches!(tool, "read" | "grep" | "ls" | "find" | "inspect_binary") {
         if inside {
             return Allow;
@@ -348,6 +356,8 @@ pub struct Ctx {
     pub discover_tools_handler: Option<Box<dyn Fn(&str) -> Result<String, String>>>,
     /// Optional handler for opt-in `media_generate_image` / `media_generate_video` tools.
     pub media_handler: Option<Box<dyn Fn(&str, &Value) -> Result<String, String>>>,
+    /// Optional handler for native Agent Wire tools (`wire_search`, `wire_read`, `wire_cite`, `wire_run`).
+    pub wire_handler: Option<Box<dyn Fn(&str, &Value) -> Result<String, String>>>,
     /// Configured lifecycle hooks (`PreToolUse`, `PostToolUse`, `Stop`).
     pub hooks: Vec<hooks::HookSpec>,
     /// Exit code of the latest `bash` tool execution (cleared at the start of `tools::run`).
@@ -526,6 +536,7 @@ impl Ctx {
             subagent_handler: None,
             discover_tools_handler: None,
             media_handler: None,
+            wire_handler: None,
             hooks: Vec::new(),
             last_bash_exit_code: RefCell::new(None),
         })
@@ -878,6 +889,31 @@ pub fn specs() -> Vec<(&'static str, &'static str, Value)> {
             ], &["job_id"])),
         ("media_list_models", "List sd-server recipes, model files, and capabilities.",
             schema(&[], &[])),
+        ("wire_search", "Search live web, Hacker News, Reddit (with archive fallback), and Wikipedia via native Agent Wire.",
+            schema(&[
+                ("query", "string", "Search query"),
+                ("limit", "integer", "Max results (default 6)"),
+            ], &["query"])),
+        ("wire_read", "Fetch and clean a web URL or Reddit thread into spotlight-wrapped, BM25-sliced Markdown.",
+            schema(&[
+                ("url", "string", "HTTP/HTTPS public URL"),
+                ("query", "string", "Optional focus query for BM25 slicing"),
+                ("max_tokens", "integer", "Approximate token budget"),
+            ], &["url"])),
+        ("wire_cite", "Anonymously verify URLs cited in text and count [[UNSOURCED]] markers.",
+            schema(&[("text", "string", "Draft answer text containing URLs")], &["text"])),
+        ("wire_feed", "Fetch a live feed from reddit (sub[:hot|top|new]), hn (front|new|best), github (owner/repo releases), arxiv, or rss URL.",
+            schema(&[
+                ("platform", "string", "One of: reddit, hn, github, arxiv, rss"),
+                ("target", "string", "Subreddit[:sort], HN mode, owner/repo, arXiv query, or RSS URL"),
+                ("limit", "integer", "Max items (default 8, max 30)"),
+            ], &["platform", "target"])),
+        ("wire_run", "Execute a multi-step native Agent Wire pipeline (search/feed/read/cite) keeping raw pages out of context.",
+            obj([
+                ("type", "object".into()),
+                ("properties", obj([("steps", obj([("type", "array".into()), ("description", "List of {op, ...} steps".into())]))])),
+                ("required", Value::Arr(vec!["steps".into()])),
+            ])),
     ]
 }
 
@@ -1193,10 +1229,17 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
         | "media_generate_video"
         | "media_job_status"
         | "media_list_models" => {
-            ctx.check(name, &ctx.root, &format!("{name} (opt-in diffusion)"))?;
+            ctx.check(name, &ctx.root, &format!("{name} (local diffusion)"))?;
             match &ctx.media_handler {
                 Some(h) => h(name, args),
-                None => Err("diffusion generation is disabled by default; set [media] enabled = true and allow_diffusion = true".into()),
+                None => Err("diffusion generation is turned off in config ([media] allow_diffusion = false)".into()),
+            }
+        }
+        "wire_search" | "wire_read" | "wire_cite" | "wire_run" | "wire_feed" => {
+            ctx.check(name, &ctx.root, name)?;
+            match &ctx.wire_handler {
+                Some(h) => h(name, args),
+                None => Err("Agent Wire is disabled (enable in `peridot onboarding` or [wire] enabled = true)".into()),
             }
         }
         name if name.starts_with("mcp__") => {

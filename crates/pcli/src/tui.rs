@@ -31,6 +31,7 @@ pub const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd { name: "/provider", desc: "Switch provider (llama-server, strata-poly, nim, anthropic, openai, gemini)" },
     SlashCmd { name: "/workspace", desc: "Manage attached workspace folders (list | add <dir> | remove <dir>)" },
     SlashCmd { name: "/theme", desc: "Switch persistent theme (peridot, uncoalesced, obsidian, amber, phosphor)" },
+    SlashCmd { name: "/wire", desc: "Toggle or check native Agent Wire live internet access (/wire [on|off|status])" },
     SlashCmd { name: "/skills", desc: "List, install, pin, or unarchive skills (/skills install|pin|unarchive)" },
     SlashCmd { name: "/learn", desc: "Distill this workflow or topic into a reusable skill (/learn [topic])" },
     SlashCmd { name: "/reflect", desc: "Save durable session learnings into pmem, MIND.md, or skills" },
@@ -2996,6 +2997,23 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         println!("{}[error]{} {}", p.error, p.reset, term_safe(runtime.ready_err.as_deref().unwrap_or("provider unavailable")));
                     }
                 }
+                "/wire" => match arg1 {
+                    Some("on") | Some("enable") => {
+                        cfg.insert("wire.enabled".into(), "true".into());
+                        let _ = home::write_config(&cfg);
+                        println!("{}[wire]{} enabled (active when [cloud] enabled != false)", p.accent, p.reset);
+                    }
+                    Some("off") | Some("disable") => {
+                        cfg.insert("wire.enabled".into(), "false".into());
+                        let _ = home::write_config(&cfg);
+                        println!("{}[wire]{} disabled", p.muted, p.reset);
+                    }
+                    _ => {
+                        let on = tools::wire::wire_enabled(&cfg);
+                        let mode = tools::wire::wire_mode(&cfg);
+                        println!("{}[wire]{} enabled={on} mode={mode} (/wire on|off)", p.accent, p.reset);
+                    }
+                },
                 "/theme" => match arg1 {
                     Some(name) => match ThemeKind::from_name(name) {
                         Some(t) => {
