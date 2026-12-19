@@ -14,6 +14,7 @@ mod plugins;
 mod setup;
 mod term_unix;
 mod theme;
+mod tips;
 mod tui;
 mod wire;
 
@@ -1857,6 +1858,37 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("onboarding") => match setup::run_onboarding(&cwd) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("peridot: {}", term_safe(&e));
+                ExitCode::FAILURE
+            }
+        },
+        Some("tips") | Some("tip") => {
+            let mut cfg = load_config();
+            match argv.get(1).map(String::as_str) {
+                Some("off") | Some("disable") => {
+                    tips::set_tips_enabled(&mut cfg, false);
+                    let _ = home::write_config(&cfg);
+                    println!("Contextual tips turned OFF (re-enable with `peridot tip on` or `/tip on`).");
+                }
+                Some("on") | Some("enable") => {
+                    tips::set_tips_enabled(&mut cfg, true);
+                    let _ = home::write_config(&cfg);
+                    println!("Contextual tips turned ON. {}", tips::OPT_OUT_FOOTER);
+                }
+                Some("list") | Some("all") => println!("{}", tips::TipEngine::format_all()),
+                _ => {
+                    println!(
+                        "tips enabled: {}\n{}",
+                        tips::tips_enabled(&cfg),
+                        tips::OPT_OUT_FOOTER
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
         Some("theme") => {
             let sub = argv.get(1).map(String::as_str).unwrap_or("list");
             match sub {

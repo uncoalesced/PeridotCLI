@@ -204,6 +204,7 @@ mod win_tty {
         Up,
         Down,
         Select,
+        Toggle,
         Cancel,
     }
 
@@ -230,7 +231,8 @@ mod win_tty {
                 match ke.w_virtual_key_code {
                     VK_UP => return Some(KeyAction::Up),
                     VK_DOWN => return Some(KeyAction::Down),
-                    VK_RETURN | VK_SPACE => return Some(KeyAction::Select),
+                    VK_RETURN => return Some(KeyAction::Select),
+                    VK_SPACE => return Some(KeyAction::Toggle),
                     VK_ESCAPE => return Some(KeyAction::Cancel),
                     _ => {
                         if ke.u_char == b'k' as u16 {
@@ -271,14 +273,15 @@ mod win_tty {
     pub fn is_stdin_tty() -> bool {
         term_unix::is_stdin_tty()
     }
-    pub enum KeyAction { Up, Down, Select, Cancel }
+    pub enum KeyAction { Up, Down, Select, Toggle, Cancel }
     pub fn read_key() -> Option<KeyAction> {
         let _guard = term_unix::RawModeGuard::enter()?;
         loop {
             match term_unix::read_key_raw()? {
                 UnixKey::Up | UnixKey::Char('k') => return Some(KeyAction::Up),
                 UnixKey::Down | UnixKey::Char('j') => return Some(KeyAction::Down),
-                UnixKey::Enter | UnixKey::Char(' ') => return Some(KeyAction::Select),
+                UnixKey::Enter => return Some(KeyAction::Select),
+                UnixKey::Char(' ') => return Some(KeyAction::Toggle),
                 UnixKey::Esc | UnixKey::CtrlC => return Some(KeyAction::Cancel),
                 _ => {}
             }
@@ -351,7 +354,7 @@ pub fn pick_one(title: &str, choices: &[Choice], default_idx: usize) -> Option<u
                 Some(win_tty::KeyAction::Down) => {
                     selected = (selected + 1) % choices.len();
                 }
-                Some(win_tty::KeyAction::Select) => return Some(selected),
+                Some(win_tty::KeyAction::Select) | Some(win_tty::KeyAction::Toggle) => return Some(selected),
                 Some(win_tty::KeyAction::Cancel) | None => return None,
             }
             print!("\x1b[{}A", choices.len());
@@ -382,6 +385,226 @@ pub fn pick_one(title: &str, choices: &[Choice], default_idx: usize) -> Option<u
         }
         Some(selected)
     }
+}
+
+fn render_multi_choices(choices: &[Choice], cursor: usize, checked: &[bool], c_pal: SetupColors) {
+    for (idx, c) in choices.iter().enumerate() {
+        print!("\x1b[2K");
+        let box_mark = if checked[idx] { "[x]" } else { "[ ]" };
+        if idx == cursor {
+            let note = if c.note.is_empty() { String::new() } else { format!(" - {}", c.note) };
+            println!("{} -> {box_mark} {}{}{}", c_pal.lime, c.label, note, c_pal.reset);
+        } else {
+            let note = if c.note.is_empty() {
+                String::new()
+            } else {
+                format!(" {}({}){}", c_pal.taupe, c.note, c_pal.reset)
+            };
+            println!("    {}{box_mark} {}{}{}", c_pal.mint, c.label, c_pal.reset, note);
+        }
+    }
+    let _ = io::stdout().flush();
+}
+
+/// Keyboard-only checkbox multi-selector (`Up/Down` navigate, `Space` toggle, `Enter` confirm, `Esc` cancel).
+pub fn pick_many(title: &str, choices: &[Choice], defaults: &[bool]) -> Option<Vec<usize>> {
+    if choices.is_empty() {
+        return Some(Vec::new());
+    }
+    let c_pal = SetupColors::active();
+    let mut checked: Vec<bool> = (0..choices.len())
+        .map(|i| defaults.get(i).copied().unwrap_or(false))
+        .collect();
+    let mut cursor = 0usize;
+    println!("\n{}{}{}", c_pal.gold, title, c_pal.reset);
+
+    if win_tty::is_stdin_tty() {
+        println!("{}   ↑↓ navigate   SPACE toggle   ENTER confirm   ESC cancel{}", c_pal.taupe, c_pal.reset);
+        render_multi_choices(choices, cursor, &checked, c_pal);
+        loop {
+            match win_tty::read_key() {
+                Some(win_tty::KeyAction::Up) => {
+                    cursor = if cursor == 0 { choices.len() - 1 } else { cursor - 1 };
+                }
+                Some(win_tty::KeyAction::Down) => {
+                    cursor = (cursor + 1) % choices.len();
+                }
+                Some(win_tty::KeyAction::Toggle) => {
+                    checked[cursor] = !checked[cursor];
+                }
+                Some(win_tty::KeyAction::Select) => {
+                    return Some(
+                        checked
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &on)| on.then_some(i))
+                            .collect(),
+                    );
+                }
+                Some(win_tty::KeyAction::Cancel) | None => return None,
+            }
+            print!("\x1b[{}A", choices.len());
+            render_multi_choices(choices, cursor, &checked, c_pal);
+        }
+    } else {
+        for (idx, c) in choices.iter().enumerate() {
+            let mark = if checked[idx] { "x" } else { " " };
+            println!("  [{}][{mark}] {} ({})", idx + 1, c.label, c.note);
+        }
+        print!("{}Comma-separated numbers (Enter keeps defaults): {}", c_pal.grape, c_pal.reset);
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
+        let t = line.trim();
+        if t.eq_ignore_ascii_case("q") || t.eq_ignore_ascii_case("esc") {
+            return None;
+        }
+        if !t.is_empty() {
+            checked.fill(false);
+            for part in t.split(',') {
+                if let Ok(n) = part.trim().parse::<usize>() {
+                    if (1..=choices.len()).contains(&n) {
+                        checked[n - 1] = true;
+                    }
+                }
+            }
+        }
+        Some(
+            checked
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &on)| on.then_some(i))
+                .collect(),
+        )
+    }
+}
+
+/// Interactive preference-focused onboarding (`peridot onboarding` / `/onboarding`).
+/// Distinct from `peridot setup` (which handles hardware scan, dirs, trust, diffusion opt-out, models, plugins).
+pub fn run_onboarding(workspace_root: &Path) -> Result<(), String> {
+    let c = SetupColors::active();
+    let _ = home::ensure_layout();
+    let mut cfg = crate::load_config();
+    println!();
+    println!("{}┌── PERIDOT ONBOARDING (Keyboard-Only) ─────────────────────┐{}", c.taupe, c.reset);
+    println!("{}│{} Preferences, 12-role profile, API keys, Agent Wire,       {}│{}", c.taupe, c.reset, c.taupe, c.reset);
+    println!("{}│{} per-repo skills/plugins, theme, and contextual tips.      {}│{}", c.taupe, c.reset, c.taupe, c.reset);
+    println!("{}└───────────────────────────────────────────────────────────┘{}", c.taupe, c.reset);
+
+    // 1. Expanded 12-role profile
+    let prof_choices = [
+        Choice::new("yes", "Configure my profile (12 roles)", "Sets USER.md so answers match your discipline & style"),
+        Choice::new("skip", "Skip profile for now", "Run `peridot setup profile` anytime later"),
+    ];
+    if pick_one("[01/06] About You", &prof_choices, 0)
+        .is_some_and(|i| prof_choices[i].id == "yes")
+    {
+        write_user_profile(&home::user_profile_path())?;
+    }
+
+    // 2. Local / Cloud / Hybrid + hidden API key check
+    let mode_choices = [
+        Choice::new("hybrid", "Hybrid (Local GPU + Cloud APIs)", "Bidirectional local <-> cloud orchestration"),
+        Choice::new("local", "Local Only (Offline)", "Zero bytes leave this machine; forces cloud & wire off"),
+        Choice::new("cloud", "Cloud First", "Primary cloud model with optional local offload"),
+    ];
+    let mode_idx = pick_one("[02/06] Execution Mode (local / cloud / hybrid)", &mode_choices, 0).unwrap_or(0);
+    match mode_choices[mode_idx].id.as_str() {
+        "local" => {
+            cfg.insert("cloud.enabled".into(), "false".into());
+            cfg.insert("wire.enabled".into(), "false".into());
+            cfg.insert("defaults.provider".into(), "llama-server".into());
+        }
+        "cloud" | "hybrid" => {
+            cfg.insert("cloud.enabled".into(), "true".into());
+            let cur_p = cfg.get("defaults.provider").map(String::as_str).unwrap_or("nim");
+            let cur_m = cfg.get("defaults.model").map(String::as_str);
+            if let Some((p, m)) = pick_provider_and_model(cur_p, cur_m, workspace_root)? {
+                cfg.insert("defaults.provider".into(), p);
+                if let Some(model) = m {
+                    cfg.insert("defaults.model".into(), model);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 3. Optional Agent Wire live internet selection
+    let cloud_on = cfg.get("cloud.enabled").map(|v| v != "false").unwrap_or(true);
+    if cloud_on {
+        let wire_choices = [
+            Choice::new("off", "Off (default)", "No live web/Reddit/HN/arXiv access until you toggle /wire on"),
+            Choice::new("native", "Native wire_* tools (recommended)", "Zero-dep Rust std + curl search/feed/read/cite/run"),
+            Choice::new("both", "Full (native wire_* + agent-wire MCP)", "Also exposes optional external agent-wire MCP bridge"),
+        ];
+        if let Some(wi) = pick_one("[03/06] Optional Agent Wire (live web, Reddit, HN, GitHub, arXiv)", &wire_choices, 0) {
+            match wire_choices[wi].id.as_str() {
+                "native" => {
+                    cfg.insert("wire.enabled".into(), "true".into());
+                    cfg.insert("wire.mode".into(), "native".into());
+                }
+                "both" => {
+                    cfg.insert("wire.enabled".into(), "true".into());
+                    cfg.insert("wire.mode".into(), "both".into());
+                }
+                _ => {
+                    cfg.insert("wire.enabled".into(), "false".into());
+                }
+            }
+        }
+    } else {
+        println!("\n{}[03/06] Agent Wire skipped (offline mode keeps all internet tools off).{}", c.taupe, c.reset);
+    }
+
+    // 4. Keyboard-only per-repo skill & plugin checklist
+    let ws_key = tools::show(workspace_root);
+    let skill_items = [
+        Choice::new("ponytail", "Code discipline (Ponytail ultra)", "Minimalist diffs, reuse checks, zero bloat"),
+        Choice::new("wire", "Agent Wire skill", "Web/Reddit/HN/arXiv sourcing + UNTRUSTED_DATA envelope"),
+        Choice::new("media", "Media & motion graphics (sd-server / OVH / cinetic)", "Image/video generation & verification"),
+        Choice::new("discernment", "Discernment check", "Verify factual claims & citations before finishing"),
+        Choice::new("plugins", "Local plugins (~/.prdt/plugins/)", "Load enabled local plugin manifests for this repo"),
+    ];
+    let defs = [true, cfg.get("wire.enabled").is_some_and(|v| v == "true"), true, true, false];
+    if let Some(picks) = pick_many(&format!("[04/06] Select skills/plugins for {ws_key}"), &skill_items, &defs) {
+        let selected_ids: Vec<&str> = picks.iter().map(|&i| skill_items[i].id.as_str()).collect();
+        cfg.insert("onboarding.repo_skills".into(), selected_ids.join(";"));
+        if selected_ids.contains(&"plugins") {
+            cfg.insert("plugins.enabled".into(), "true".into());
+        }
+    }
+
+    // 5. Theme picker (incl. Sandy Shores light mode & +custom)
+    let cur_theme = cfg.get("ui.theme").map(String::as_str).unwrap_or("peridot");
+    let themes = theme_choices(cur_theme);
+    let def_ti = themes.iter().position(|t| t.id == cur_theme).unwrap_or(0);
+    if let Some(ti) = pick_one("[05/06] Terminal Theme (incl. Sandy Shores light mode & +custom)", &themes, def_ti) {
+        let picked = &themes[ti].id;
+        if picked == "+custom" {
+            if let Ok((ct, _, path)) = theme::prompt_custom_theme() {
+                cfg.insert("ui.theme".into(), ct.name);
+                println!("{}[saved theme]{} {}", c.lime, c.reset, tools::show(&path));
+            }
+        } else {
+            cfg.insert("ui.theme".into(), picked.clone());
+        }
+    }
+
+    // 6. Tips prompt (default ON)
+    let tip_choices = [
+        Choice::new("on", "Keep contextual tips ON (recommended for new users)", "Short keyboard hints with opt-out footer"),
+        Choice::new("off", "Turn tips OFF", "You can re-enable anytime with /tip on"),
+    ];
+    if let Some(ti) = pick_one("[06/06] Contextual Tips", &tip_choices, 0) {
+        let on = tip_choices[ti].id == "on";
+        crate::tips::set_tips_enabled(&mut cfg, on);
+    }
+
+    let saved = home::write_config(&cfg)?;
+    println!("\n{}[onboarding complete]{} saved {}", c.lime, c.reset, tools::show(&saved));
+    println!("{}Run `peridot setup` for hardware scan, folder trust, diffusion opt-out, and model downloads.{}", c.taupe, c.reset);
+    println!("{}{}{}", c.taupe, crate::tips::OPT_OUT_FOOTER, c.reset);
+    Ok(())
 }
 
 fn read_line_prompt(prompt: &str) -> Result<String, String> {
@@ -821,6 +1044,44 @@ pub fn run_wizard(section: Option<&str>, workspace_root: &Path) -> Result<(), St
         }
     }
 
+    // Hardware profile scan -> ~/.prdt/hardware.json
+    let hw = crate::hardware::detect_hardware();
+    let hw_saved = crate::hardware::save_hardware_profile(&hw);
+    println!(
+        "\n{}[hardware]{} tier={} ram={}GB vram={}GB gpu={} ({})",
+        c.lime,
+        c.reset,
+        hw.tier.as_str(),
+        hw.total_ram_gb,
+        hw.total_vram_gb,
+        hw.gpus.len(),
+        hw_saved.as_ref().map(|p| tools::show(p)).unwrap_or_else(|_| "not saved".into())
+    );
+    println!("  Recommended models: `peridot models recommend` or `peridot models search --uncensored <query>`");
+
+    // Folder trust explanation
+    println!("\n{}[folder trust]{} Peridot only reads AGENTS.md, hooks, and project configs from trusted folders.", c.gold, c.reset);
+    println!("  Trust list: {} (edit or approve on launch for each workspace).", tools::show(&home::trusted_workspaces_path()));
+
+    // Diffusion opt-out prompt (DEFAULT ON)
+    let diff_choices = [
+        Choice::new("on", "Keep local diffusion ON (default)", "Enables sd-server / sd-cli / OpenVideoHarness image & video tools"),
+        Choice::new("off", "Turn diffusion OFF", "Sets [media] allow_diffusion = false"),
+    ];
+    if let Some(di) = pick_one("Local image/video diffusion (sd-server) is ON by default. Keep enabled or turn off?", &diff_choices, 0) {
+        let on = diff_choices[di].id == "on";
+        cfg.insert("media.allow_diffusion".into(), if on { "true" } else { "false" }.into());
+    }
+
+    // Tips prompt (DEFAULT ON)
+    let tip_choices = [
+        Choice::new("on", "Leave contextual tips enabled (default)", "Short command tips while learning Peridot"),
+        Choice::new("off", "Turn tips off", "Re-enable anytime via /tip on"),
+    ];
+    if let Some(ti) = pick_one("Do you want to leave contextual tips enabled?", &tip_choices, 0) {
+        crate::tips::set_tips_enabled(&mut cfg, tip_choices[ti].id == "on");
+    }
+
     if flow == "full" {
         println!("\n{}[04/05] About You{}", c.gold, c.reset);
         let prof_choices = [
@@ -837,7 +1098,15 @@ pub fn run_wizard(section: Option<&str>, workspace_root: &Path) -> Result<(), St
         let cur_theme = cfg.get("ui.theme").map(String::as_str).unwrap_or("peridot");
         let themes = theme_choices(cur_theme);
         if let Some(ti) = pick_one("Choose your terminal palette:", &themes, 0) {
-            cfg.insert("ui.theme".into(), themes[ti].id.clone());
+            let picked = &themes[ti].id;
+            if picked == "+custom" {
+                if let Ok((ct, _, path)) = theme::prompt_custom_theme() {
+                    cfg.insert("ui.theme".into(), ct.name);
+                    println!("{}[saved theme]{} {}", c.lime, c.reset, tools::show(&path));
+                }
+            } else {
+                cfg.insert("ui.theme".into(), picked.clone());
+            }
         }
     }
 
@@ -851,13 +1120,15 @@ pub fn run_wizard(section: Option<&str>, workspace_root: &Path) -> Result<(), St
 
     println!("\n{}────────────────────────────────────────────────────────────{}", c.taupe, c.reset);
     println!("{}To edit your configuration:{}", c.mint, c.reset);
-    println!("  {}peridot setup{}           Re-run the onboarding wizard", c.lime, c.reset);
+    println!("  {}peridot onboarding{}      Personalize roles, keys, Agent Wire, repo skills, theme & tips", c.lime, c.reset);
+    println!("  {}peridot setup{}           Hardware scan, dirs, folder trust, diffusion opt-out & models", c.lime, c.reset);
     println!("  {}peridot setup model{}     Change provider / model / API key", c.lime, c.reset);
     println!("  {}peridot setup skills{}    Install skills from a GitHub repo", c.lime, c.reset);
     println!("  {}peridot setup profile{}   Edit ~/.prdt/USER.md", c.lime, c.reset);
     println!("  {}peridot config{}          View current settings", c.lime, c.reset);
     println!("\n{}Config file:{} {}", c.taupe, c.reset, tools::show(&saved));
     println!("{}Ready to go! Run `peridot` (or `prdt`) to start, or `peridot doctor` to check health.{}", c.lime, c.reset);
+    println!("{}{}{}", c.taupe, crate::tips::OPT_OUT_FOOTER, c.reset);
     Ok(())
 }
 

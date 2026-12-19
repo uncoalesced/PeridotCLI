@@ -1,6 +1,6 @@
 # Privacy Policy
 
-**Effective date:** December 18, 2026  
+**Effective date:** December 19, 2026  
 **Project:** Peridot CLI (`peridot`, `prdt`, `pmem-mcp`)  
 **Maintainer:** `uncoalesced` (`mail@uncoalesced.com`)
 
