@@ -2241,6 +2241,60 @@ fn execute_agent_turn(
         &runtime.kind,
         runtime.model.as_deref(),
     );
+    let trace_cfg = agent::trace::TraceConfig::from_config(tc.cfg);
+    let (trace_rec, trace_meta) = if trace_cfg.enabled {
+        let run_id = session
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| tc.checkpoint_id.to_string());
+        let meta = agent::trace::TraceMeta {
+            provider: runtime.kind.clone(),
+            model: runtime.model.clone().unwrap_or_default(),
+            effort: Some(tc.effort.to_string()),
+            parent_run_id: None,
+        };
+        let mut trace_secrets = ctx.secret_vars.clone();
+        trace_secrets.extend(crate::custom_env_keys(tc.cfg));
+        match agent::trace::TraceRecorder::new(
+            &agent::trace::traces_dir(&crate::data_dir(tc.cfg)),
+            &run_id,
+            meta.clone(),
+            trace_cfg.redact,
+            trace_secrets,
+        ) {
+            Ok(rec) => {
+                let rc = Rc::new(rec);
+                let hook_rec = Rc::clone(&rc);
+                ctx.decision_hook = Some(Box::new(move |tool, _what, outcome| {
+                    hook_rec.push_decision(tool, outcome);
+                }));
+                (Some(rc), Some(meta))
+            }
+            Err(e) => {
+                println!("{}[warn]{} trace init failed: {}", p.error, p.reset, term_safe(&e));
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let on_delegate_fallback: Option<Box<dyn Fn(&str, &str, &str)>> = trace_rec.as_ref().map(|tr| {
+        let fb_rec = Rc::clone(tr);
+        let fb_p = p;
+        Box::new(move |from: &str, to: &str, reason: &str| {
+            fb_rec.record_fallback(from, to, reason);
+            eprintln!(
+                "  {}│{} {}[fallback]{} {} -> {} ({})",
+                fb_p.secondary,
+                fb_p.reset,
+                fb_p.muted,
+                fb_p.reset,
+                term_safe(from),
+                term_safe(to),
+                term_safe(reason)
+            );
+        }) as Box<dyn Fn(&str, &str, &str)>
+    });
     crate::wire_ctx_handlers(
         &mut ctx,
         tc.cfg,
@@ -2248,7 +2302,7 @@ fn execute_agent_turn(
         !is_local,
         has_delegate,
         Some(Rc::clone(&tc.shared_local_engine)),
-        None,
+        on_delegate_fallback,
     );
 
     let skills_cat = agent::skills::format_catalog(tc.discovered_skills, is_local);
@@ -2368,6 +2422,8 @@ fn execute_agent_turn(
     let run_opts = agent::RunOptions {
         verify: verify_cfg.enabled.then_some(verify_cfg),
         interactive_verify_approve: true,
+        trace: trace_rec,
+        trace_meta,
     };
     match agent::run_with_options(provider.as_ref(), &ctx, req, tc.opts.max_turns, &run_opts, &mut on_event, &mut save) {
         Ok(reply) => {

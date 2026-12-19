@@ -20,6 +20,7 @@ pub enum Event {
 pub mod learning;
 pub mod session;
 pub mod skills;
+pub mod trace;
 pub mod verify;
 
 /// `extra = false` leaves out ls, find and plan (`[tools] extra` in config).
@@ -281,6 +282,8 @@ pub fn prune_request_for_model(req: &ChatRequest) -> ChatRequest {
 pub struct RunOptions {
     pub verify: Option<verify::VerifyConfig>,
     pub interactive_verify_approve: bool,
+    pub trace: Option<std::rc::Rc<trace::TraceRecorder>>,
+    pub trace_meta: Option<trace::TraceMeta>,
 }
 
 /// Run the loop on `req` (history and new prompt already in `req.messages`).
@@ -314,13 +317,44 @@ pub fn run_with_options(
     let mut mutated_this_turn = false;
     let mut needs_verify = false;
     let mut repairs_used = 0usize;
+    let t_meta = opts.trace_meta.as_ref();
 
     for turn_idx in 0..max_turns {
+        let turn_num = turn_idx + 1;
+        let turn_started = std::time::Instant::now();
         let pruned = prune_request_for_model(&req);
-        let resp = provider.chat(&pruned).map_err(|e| e.to_string())?;
+        let ctx_sha = opts.trace.as_ref().map(|tr| {
+            let sha = trace::compute_context_sha256(&pruned);
+            tr.record_turn_start(t_meta, turn_num, &sha);
+            sha
+        });
+        let chat_started = std::time::Instant::now();
+        let resp = match provider.chat(&pruned) {
+            Ok(r) => {
+                let chat_ms = chat_started.elapsed().as_millis() as u64;
+                if let (Some(tr), Some(sha)) = (opts.trace.as_ref(), ctx_sha.as_deref()) {
+                    tr.record_model_call(t_meta, turn_num, sha, chat_ms, r.usage);
+                }
+                r
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let chat_ms = chat_started.elapsed().as_millis() as u64;
+                if let Some(tr) = opts.trace.as_ref() {
+                    tr.record_error(t_meta, Some(turn_num), ctx_sha.as_deref(), Some(chat_ms), None, &msg);
+                    tr.record_turn_end(
+                        t_meta,
+                        turn_num,
+                        turn_started.elapsed().as_millis() as u64,
+                        Some("model_error"),
+                    );
+                }
+                return Err(msg);
+            }
+        };
         if let Some(u) = resp.usage {
             on_event(&Event::Usage {
-                turn: turn_idx + 1,
+                turn: turn_num,
                 input: u.input,
                 output: u.output,
                 cached_input: u.cached_input,
@@ -333,7 +367,19 @@ pub fn run_with_options(
                 Stop::End => {
                     if let Some(vcfg) = opts.verify.as_ref().filter(|v| v.enabled) {
                         if mutated_this_turn || needs_verify {
+                            let v_started = std::time::Instant::now();
                             let rep = verify::run_verify(ctx, vcfg, opts.interactive_verify_approve);
+                            let v_ms = v_started.elapsed().as_millis() as u64;
+                            if let Some(tr) = opts.trace.as_ref() {
+                                let v_detail = format!("{} check(s)", rep.checks.len());
+                                tr.record_verify(
+                                    t_meta,
+                                    turn_num,
+                                    rep.state.as_str(),
+                                    v_ms,
+                                    Some(&v_detail),
+                                );
+                            }
                             on_event(&Event::Verify {
                                 state: rep.state.as_str().to_string(),
                                 checks: rep.checks.clone(),
@@ -343,6 +389,14 @@ pub fn run_with_options(
                                     repairs_used += 1;
                                     needs_verify = true;
                                     mutated_this_turn = false;
+                                    if let Some(tr) = opts.trace.as_ref() {
+                                        tr.record_turn_end(
+                                            t_meta,
+                                            turn_num,
+                                            turn_started.elapsed().as_millis() as u64,
+                                            Some("verify_repair"),
+                                        );
+                                    }
                                     push(
                                         &mut req,
                                         Message::User(format!(
@@ -352,30 +406,82 @@ pub fn run_with_options(
                                     );
                                     continue;
                                 }
-                                return Err(format!(
+                                let err_msg = format!(
                                     "verification FAILED: {}",
                                     verify::format_failure(&rep)
-                                ));
+                                );
+                                if let Some(tr) = opts.trace.as_ref() {
+                                    let dur = turn_started.elapsed().as_millis() as u64;
+                                    tr.record_error(
+                                        t_meta,
+                                        Some(turn_num),
+                                        None,
+                                        Some(dur),
+                                        Some(rep.state.as_str()),
+                                        &err_msg,
+                                    );
+                                    tr.record_turn_end(t_meta, turn_num, dur, Some("verify_failed"));
+                                }
+                                return Err(err_msg);
                             }
                         }
+                    }
+                    if let Some(tr) = opts.trace.as_ref() {
+                        tr.record_turn_end(
+                            t_meta,
+                            turn_num,
+                            turn_started.elapsed().as_millis() as u64,
+                            Some("completed"),
+                        );
                     }
                     on_event(&Event::Final(text.clone()));
                     return Ok(text);
                 }
-                Stop::MaxTokens => return Err(format!("reply cut off at max_tokens ({max_tokens}); partial text: {text}")),
-                Stop::ToolUse => return Err("model reported tool use but sent no tool calls".into()),
-                Stop::Other(why) => return Err(format!("model stopped: {why}")),
+                Stop::MaxTokens => {
+                    let err_msg = format!("reply cut off at max_tokens ({max_tokens}); partial text: {text}");
+                    if let Some(tr) = opts.trace.as_ref() {
+                        let dur = turn_started.elapsed().as_millis() as u64;
+                        tr.record_error(t_meta, Some(turn_num), None, Some(dur), None, &err_msg);
+                        tr.record_turn_end(t_meta, turn_num, dur, Some("max_tokens"));
+                    }
+                    return Err(err_msg);
+                }
+                Stop::ToolUse => {
+                    let err_msg = "model reported tool use but sent no tool calls".to_string();
+                    if let Some(tr) = opts.trace.as_ref() {
+                        let dur = turn_started.elapsed().as_millis() as u64;
+                        tr.record_error(t_meta, Some(turn_num), None, Some(dur), None, &err_msg);
+                        tr.record_turn_end(t_meta, turn_num, dur, Some("empty_tool_use"));
+                    }
+                    return Err(err_msg);
+                }
+                Stop::Other(why) => {
+                    let err_msg = format!("model stopped: {why}");
+                    if let Some(tr) = opts.trace.as_ref() {
+                        let dur = turn_started.elapsed().as_millis() as u64;
+                        tr.record_error(t_meta, Some(turn_num), None, Some(dur), None, &err_msg);
+                        tr.record_turn_end(t_meta, turn_num, dur, Some("stopped"));
+                    }
+                    return Err(err_msg);
+                }
             }
         }
         let mut results = Vec::new();
         for c in calls {
-            on_event(&Event::ToolCall { name: c.name.clone(), args: pjson::dumps(&c.args) });
+            let args_json = pjson::dumps(&c.args);
+            on_event(&Event::ToolCall { name: c.name.clone(), args: args_json.clone() });
+            if let Some(tr) = opts.trace.as_ref() {
+                tr.clear_decisions();
+            }
+            let tool_started = std::time::Instant::now();
             // Only tools the model was offered may run (config can switch some off).
-            let r = if req.tools.iter().any(|t| t.name == c.name) {
+            let offered = req.tools.iter().any(|t| t.name == c.name);
+            let r = if offered {
                 tools::run(ctx, &c.name, &c.args)
             } else {
                 Err(format!("unknown tool '{}'", c.name))
             };
+            let tool_ms = tool_started.elapsed().as_millis() as u64;
             let (ok, content) = match r {
                 Ok(s) => {
                     if c.name == "write" || c.name == "edit" {
@@ -390,12 +496,54 @@ pub fn run_with_options(
                 }
                 Err(s) => (false, s),
             };
+            if let Some(tr) = opts.trace.as_ref() {
+                let decision = tr
+                    .pop_decision_for(&c.name)
+                    .map(|d| d.as_str())
+                    .unwrap_or_else(|| {
+                        if offered && c.name == "plan" {
+                            "allow"
+                        } else {
+                            "unknown"
+                        }
+                    });
+                let exit_code = if c.name == "bash" {
+                    *ctx.last_bash_exit_code.borrow()
+                } else {
+                    None
+                };
+                let status_tag = if ok { "ok" } else { "err" };
+                let detail = format!("args={args_json} | {status_tag}={content}");
+                let err_field = if ok { None } else { Some(content.as_str()) };
+                tr.record_tool_call(
+                    t_meta,
+                    turn_num,
+                    &c.name,
+                    decision,
+                    tool_ms,
+                    exit_code,
+                    Some(&detail),
+                    err_field,
+                );
+            }
             on_event(&Event::ToolResult { name: c.name.clone(), ok, content: content.clone() });
             results.push(ToolResult { id: c.id, name: c.name, content, is_error: !ok });
         }
+        if let Some(tr) = opts.trace.as_ref() {
+            tr.record_turn_end(
+                t_meta,
+                turn_num,
+                turn_started.elapsed().as_millis() as u64,
+                Some("tool_use"),
+            );
+        }
         push(&mut req, Message::ToolResults(results));
     }
-    Err(format!("no final answer after {max_turns} turns"))
+    let err_msg = format!("no final answer after {max_turns} turns");
+    if let Some(tr) = opts.trace.as_ref() {
+        tr.record_error(t_meta, None, None, None, None, &err_msg);
+    }
+    Err(err_msg)
 }
 
 #[cfg(test)]
@@ -690,6 +838,7 @@ mod tests {
                 timeout_s: 30,
             }),
             interactive_verify_approve: false,
+            ..Default::default()
         };
         let mut events = Vec::new();
         let mut msgs = Vec::new();
@@ -737,6 +886,7 @@ mod tests {
                 timeout_s: 30,
             }),
             interactive_verify_approve: false,
+            ..Default::default()
         };
         let mut events = Vec::new();
         let err = run_with_options(&p, &ctx, req("write bad", false), 4, &opts, &mut |e| events.push(e.clone()), &mut |_| {}).unwrap_err();
@@ -778,6 +928,7 @@ mod tests {
                 timeout_s: 30,
             }),
             interactive_verify_approve: false,
+            ..Default::default()
         };
         let mut events = Vec::new();
         let err = run_with_options(&p, &ctx, req("fix it", false), 5, &opts, &mut |e| events.push(e.clone()), &mut |_| {}).unwrap_err();
@@ -828,5 +979,233 @@ mod tests {
         let big_docs = project_docs(&d);
         let notices = context_cap_notices("ok", &big_docs, "", &[], "", true);
         assert!(notices.iter().any(|n| n.contains("AGENTS.md hit 32 KB cap")), "{notices:?}");
+    }
+
+    #[test]
+    fn flight_recorder_captures_decisions_exit_code_hash_usage_and_redacts_secrets() {
+        let d = workspace("agent-flight-recorder");
+        let data_dir = d.join(".data");
+        let traces_dir = trace::traces_dir(&data_dir);
+        let sessions_dir = data_dir.join("sessions");
+
+        let secret_env_name = "PERIDOT_TEST_AGENT_TRACE_KEY";
+        let secret_env_val = "custom-proxy-secret-value-42";
+        std::env::set_var(secret_env_name, secret_env_val);
+
+        let planted = concat!(
+            "sk-ant-api03-secret123456 ",
+            "nvapi-secret123456 ",
+            "AIzaSySecretKey123456 ",
+            "ghp_secretToken123456 ",
+            "Bearer my-bearer-secret-99 ",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY----- ",
+            "custom-proxy-secret-value-42"
+        );
+        std::fs::write(d.join("secrets.txt"), planted).unwrap();
+        std::fs::write(d.join("outside.txt"), "nope").unwrap();
+
+        let mut ctx = tools::Ctx::new(
+            &d,
+            tools::Mode::WorkspaceWrite,
+            d.join(".s"),
+            Box::new(|what| what.contains("echo trace_yes")),
+        )
+        .unwrap();
+        ctx.secret_vars.push(secret_env_name.to_string());
+
+        let meta = trace::TraceMeta {
+            provider: "scripted".into(),
+            model: "test-model-1".into(),
+            effort: Some("medium".into()),
+            parent_run_id: None,
+        };
+        let rec = std::rc::Rc::new(
+            trace::TraceRecorder::new(
+                &traces_dir,
+                "cafe-0001",
+                meta.clone(),
+                true,
+                ctx.secret_vars.clone(),
+            )
+            .unwrap(),
+        );
+        let hook_rec = std::rc::Rc::clone(&rec);
+        ctx.decision_hook = Some(Box::new(move |tool, _what, outcome| {
+            hook_rec.push_decision(tool, outcome);
+        }));
+
+        #[cfg(windows)]
+        let bash_ok_cmd = "echo trace_yes & exit /b 3";
+        #[cfg(not(windows))]
+        let bash_ok_cmd = "echo trace_yes; exit 3";
+
+        let p = Scripted {
+            replies: RefCell::new(vec![
+                ChatResponse {
+                    text: String::new(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "1".into(),
+                            name: "read".into(),
+                            args: pjson::parse(r#"{"path":"secrets.txt"}"#).unwrap(),
+                        },
+                        ToolCall {
+                            id: "2".into(),
+                            name: "write".into(),
+                            args: pjson::parse(r#"{"path":"out.txt","content":"ok"}"#).unwrap(),
+                        },
+                        ToolCall {
+                            id: "3".into(),
+                            name: "bash".into(),
+                            args: pjson::parse(&format!(r#"{{"command":"{bash_ok_cmd}"}}"#)).unwrap(),
+                        },
+                        ToolCall {
+                            id: "4".into(),
+                            name: "bash".into(),
+                            args: pjson::parse(r#"{"command":"echo denied_ask"}"#).unwrap(),
+                        },
+                        ToolCall {
+                            id: "5".into(),
+                            name: "write".into(),
+                            args: pjson::parse(r#"{"path":"../escape.txt","content":"no"}"#).unwrap(),
+                        },
+                    ],
+                    stop: Stop::ToolUse,
+                    raw: None,
+                    usage: Some(llm::Usage {
+                        input: 150,
+                        output: 40,
+                        cached_input: Some(25),
+                    }),
+                },
+                ChatResponse {
+                    text: "all done".into(),
+                    tool_calls: vec![],
+                    stop: Stop::End,
+                    raw: None,
+                    usage: Some(llm::Usage {
+                        input: 320,
+                        output: 10,
+                        cached_input: None,
+                    }),
+                },
+            ]),
+            seen: RefCell::new(vec![]),
+        };
+
+        let opts = RunOptions {
+            verify: None,
+            interactive_verify_approve: false,
+            trace: Some(std::rc::Rc::clone(&rec)),
+            trace_meta: Some(meta.clone()),
+        };
+        let out = run_with_options(&p, &ctx, req("run trace", true), 4, &opts, &mut |_| {}, &mut |_| {}).unwrap();
+        assert_eq!(out, "all done");
+
+        let trace_file = traces_dir.join("cafe-0001.trace.jsonl");
+        assert!(trace_file.is_file());
+        let saved_raw = std::fs::read_to_string(&trace_file).unwrap();
+        for leaked in [
+            "sk-ant-api03-secret123456",
+            "nvapi-secret123456",
+            "AIzaSySecretKey123456",
+            "ghp_secretToken123456",
+            "my-bearer-secret-99",
+            "MIIEowIBAAK",
+            secret_env_val,
+        ] {
+            assert!(!saved_raw.contains(leaked), "saved trace leaked {leaked}:\n{saved_raw}");
+        }
+        assert!(saved_raw.contains("[REDACTED_PEM]"), "{saved_raw}");
+        assert!(saved_raw.contains("Bearer ***"), "{saved_raw}");
+
+        let entries = trace::read_trace_lines(&traces_dir, "cafe-0001").unwrap();
+        let tool_entries: Vec<&pjson::Value> = entries
+            .iter()
+            .filter(|e| e.get("kind").and_then(|v| v.as_str()) == Some("tool_call"))
+            .collect();
+        assert_eq!(tool_entries.len(), 5);
+        assert_eq!(
+            tool_entries
+                .iter()
+                .map(|e| (
+                    e.get("tool").and_then(|v| v.as_str()).unwrap(),
+                    e.get("decision").and_then(|v| v.as_str()).unwrap(),
+                    e.get("exit_code").and_then(|v| v.as_int()),
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("read", "allow", None),
+                ("write", "allow", None),
+                ("bash", "ask_yes", Some(3)),
+                ("bash", "ask_no", None),
+                ("write", "deny", None),
+            ]
+        );
+
+        let turn_starts: Vec<&pjson::Value> = entries
+            .iter()
+            .filter(|e| e.get("kind").and_then(|v| v.as_str()) == Some("turn_start"))
+            .collect();
+        assert_eq!(turn_starts.len(), 2);
+        let expected_sha = trace::compute_context_sha256(&p.seen.borrow()[0]);
+        assert_eq!(
+            turn_starts[0].get("context_sha256").and_then(|v| v.as_str()),
+            Some(expected_sha.as_str())
+        );
+
+        let model_calls: Vec<&pjson::Value> = entries
+            .iter()
+            .filter(|e| e.get("kind").and_then(|v| v.as_str()) == Some("model_call"))
+            .collect();
+        assert_eq!(model_calls.len(), 2);
+        assert_eq!(
+            model_calls[0]
+                .get("usage")
+                .and_then(|u| u.get("input"))
+                .and_then(|v| v.as_int()),
+            Some(150)
+        );
+        assert_eq!(
+            model_calls[0]
+                .get("usage")
+                .and_then(|u| u.get("cached_input"))
+                .and_then(|v| v.as_int()),
+            Some(25)
+        );
+
+        // Also verify redact=false writes raw, and export_trace_jsonl still scrubs all secrets.
+        let rec_unredacted = trace::TraceRecorder::new(
+            &traces_dir,
+            "cafe-0002",
+            meta,
+            false,
+            ctx.secret_vars.clone(),
+        )
+        .unwrap();
+        rec_unredacted.record_tool_call(None, 1, "read", "allow", 1, None, Some(planted), None);
+        let unredacted_entries = trace::read_trace_lines(&traces_dir, "cafe-0002").unwrap();
+        let exported = trace::export_trace_jsonl(&unredacted_entries, &ctx.secret_vars);
+        std::env::remove_var(secret_env_name);
+        for leaked in [
+            "sk-ant-api03-secret123456",
+            "nvapi-secret123456",
+            "AIzaSySecretKey123456",
+            "ghp_secretToken123456",
+            "my-bearer-secret-99",
+            "MIIEowIBAAK",
+            secret_env_val,
+        ] {
+            assert!(!exported.contains(leaked), "export leaked {leaked}:\n{exported}");
+        }
+
+        // Verify sibling traces/ directory never pollutes session::list or learning::search_sessions.
+        let _ = std::fs::create_dir_all(&sessions_dir);
+        assert!(session::list(&sessions_dir).is_empty());
+        let search_out = learning::search_sessions(&sessions_dir, "trace_yes", 5).unwrap();
+        assert!(
+            search_out.contains("no matching sessions") && !search_out.contains("cafe-0001"),
+            "{search_out}"
+        );
     }
 }

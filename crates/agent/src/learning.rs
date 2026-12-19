@@ -72,6 +72,148 @@ pub fn contains_secret_shape(s: &str) -> bool {
             .any(|tok| tok.starts_with("sk-") && tok.len() >= 16)
 }
 
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+}
+
+fn is_bearer_token_char(b: u8) -> bool {
+    b.is_ascii_graphic()
+        && !matches!(b, b'"' | b'\'' | b',' | b')' | b']' | b'}' | b';' | b'<' | b'>')
+}
+
+fn has_prefix_boundary(bytes: &[u8], i: usize, disallow_hyphen: bool) -> bool {
+    if i == 0 {
+        return true;
+    }
+    let prev = bytes[i - 1];
+    if !prev.is_ascii() {
+        return true;
+    }
+    if prev.is_ascii_alphanumeric() || prev == b'_' {
+        return false;
+    }
+    if disallow_hyphen && prev == b'-' {
+        return false;
+    }
+    true
+}
+
+fn scan_prefixed_token_end(bytes: &[u8], start: usize, min_suffix_non_dot: usize) -> Option<usize> {
+    let mut j = start;
+    while j < bytes.len() && is_token_char(bytes[j]) {
+        j += 1;
+    }
+    while j > start && bytes[j - 1] == b'.' {
+        j -= 1;
+    }
+    if j.saturating_sub(start) < min_suffix_non_dot {
+        return None;
+    }
+    Some(j)
+}
+
+/// Scrub PEM blocks, `Bearer` tokens, and known API key prefixes while preserving surrounding text.
+pub fn redact_secret_shapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !text.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let rest = &text[i..];
+
+        if rest.starts_with("-----BEGIN ") {
+            if let Some(end_rel) = rest.find("-----END ") {
+                let after_end = &rest[end_rel + 9..];
+                let line_end = after_end.find('\n').unwrap_or(after_end.len());
+                let finish_rel = if let Some(dashes_rel) = after_end[..line_end].find("-----") {
+                    end_rel + 9 + dashes_rel + 5
+                } else {
+                    end_rel + 9 + line_end
+                };
+                out.push_str("[REDACTED_PEM]");
+                i += finish_rel;
+                continue;
+            } else {
+                out.push_str("[REDACTED_PEM]");
+                break;
+            }
+        }
+
+        if rest.len() > 7
+            && rest[..6].eq_ignore_ascii_case("bearer")
+            && matches!(bytes[i + 6], b' ' | b'\t')
+            && has_prefix_boundary(bytes, i, false)
+        {
+            let mut ws_end = i + 6;
+            while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
+                ws_end += 1;
+            }
+            let mut tok_end = ws_end;
+            while tok_end < bytes.len() && is_bearer_token_char(bytes[tok_end]) {
+                tok_end += 1;
+            }
+            while tok_end > ws_end && bytes[tok_end - 1] == b'.' {
+                tok_end -= 1;
+            }
+            if tok_end > ws_end {
+                out.push_str("Bearer ***");
+                i = tok_end;
+                continue;
+            }
+        }
+
+        let explicit = ["sk-ant-", "nvapi-", "AIza", "ghp_", "github_pat_"];
+        let mut matched_explicit = None;
+        if has_prefix_boundary(bytes, i, false) {
+            for pfx in explicit {
+                if rest.starts_with(pfx) {
+                    if let Some(end) = scan_prefixed_token_end(bytes, i + pfx.len(), 1) {
+                        matched_explicit = Some(end);
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(end) = matched_explicit {
+            out.push_str("***");
+            i = end;
+            continue;
+        }
+
+        if rest.starts_with("sk-") && has_prefix_boundary(bytes, i, true) {
+            if let Some(end) = scan_prefixed_token_end(bytes, i + 3, 13) {
+                if end - i >= 16 {
+                    out.push_str("***");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Redact known secret shapes plus any active environment variable secrets in `secret_var_names`.
+pub fn redact_with_env_secrets(text: &str, secret_var_names: &[String]) -> String {
+    let mut out = redact_secret_shapes(text);
+    for name in secret_var_names {
+        if let Ok(val) = std::env::var(name) {
+            let trimmed = val.trim();
+            if trimmed.len() >= 4 {
+                out = llm::redact(&out, Some(trimmed));
+            }
+        }
+    }
+    out
+}
+
 pub fn load_heart(global_home: Option<&Path>) -> String {
     if let Some(gh) = global_home {
         let p = gh.join("HEART.md");
@@ -823,6 +965,48 @@ mod tests {
         assert!(contains_secret_shape("key is sk-ant-1234567890abcdef"));
         assert!(contains_secret_shape("nvapi-abcdef123456"));
         assert!(!contains_secret_shape("User uses Python 3.11 on E drive."));
+    }
+
+    #[test]
+    fn redact_secret_shapes_and_env_secrets_scrub_cleanly() {
+        let sample = concat!(
+            "a=sk-ant-api03-1234567890, ",
+            "b=\"nvapi-abc123def456\", ",
+            "c=AIzaSyDummyKey12345. ",
+            "d=ghp_0123456789abcdef ",
+            "e=github_pat_11ABC_xyz ",
+            "f=sk-1234567890abcdef ",
+            "auth=\"bearer my.jwt.tok_123\" ",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY-----\n",
+            "keep task-9876543210fedcba and sk-short."
+        );
+        let scrubbed = redact_secret_shapes(sample);
+        for leaked in [
+            "sk-ant-api03",
+            "nvapi-abc123",
+            "AIzaSyDummyKey",
+            "ghp_012345",
+            "github_pat_11ABC",
+            "sk-1234567890abcdef",
+            "my.jwt.tok_123",
+            "MIIEowIBAAK",
+        ] {
+            assert!(!scrubbed.contains(leaked), "leaked {leaked} in: {scrubbed}");
+        }
+        assert!(scrubbed.contains("f=*** "), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED_PEM]"), "{scrubbed}");
+        assert!(scrubbed.contains("Bearer ***"), "{scrubbed}");
+        assert!(scrubbed.contains("c=***."), "period preserved: {scrubbed}");
+        assert!(scrubbed.contains("keep task-9876543210fedcba and sk-short."), "{scrubbed}");
+        assert_eq!(redact_secret_shapes("keep task-1234567890abcdef"), "keep task-1234567890abcdef");
+
+        std::env::set_var("PERIDOT_TEST_REDACT_ENV_1", "custom-env-secret-9988");
+        let vars = vec!["PERIDOT_TEST_REDACT_ENV_1".to_string()];
+        let out = redact_with_env_secrets("token=custom-env-secret-9988 and sk-ant-xyz123", &vars);
+        std::env::remove_var("PERIDOT_TEST_REDACT_ENV_1");
+        assert!(!out.contains("custom-env-secret-9988"), "{out}");
+        assert!(!out.contains("sk-ant-xyz123"), "{out}");
+        assert!(out.contains("token=*** and ***"), "{out}");
     }
 
     #[test]
