@@ -50,7 +50,7 @@ Please report security issues privately before opening a public issue:
 - Use GitHub **Private Vulnerability Reporting** on `uncoalesced/PeridotCLI`, or email:
 
 ```text
-uncoalesced@gmail.com
+mail@uncoalesced.com
 ```
 
 Include reproduction steps, affected crate/file, proof-of-concept details, and OS/environment. We aim to acknowledge reports within 48 hours and coordinate a fix before public disclosure.

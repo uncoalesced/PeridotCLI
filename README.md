@@ -1,253 +1,331 @@
 <div align="center">
 
-```text
+<pre>
 ██████╗ ███████╗██████╗ ██╗██████╗  ██████╗ ████████╗
 ██╔══██╗██╔════╝██╔══██╗██║██╔══██╗██╔═══██╗╚══██╔══╝
-██████╔╝█████╗  ██████╔╝██║██║  ██║██║   ██║   ██║
-██╔═══╝ ██╔══╝  ██╔══██╗██║██║  ██║██║   ██║   ██║
-██║     ███████╗██║  ██║██║██████╔╝╚██████╔╝   ██║
-╚═╝     ╚══════╝╚═╝  ╚═╝╚═╝╚═════╝  ╚═════╝    ╚═╝
-```
+██████╔╝█████╗  ██████╔╝██║██║  ██║██║   ██║   ██║   
+██╔═══╝ ██╔══╝  ██╔══██╗██║██║  ██║██║   ██║   ██║   
+██║     ███████╗██║  ██║██║██████╔╝╚██████╔╝   ██║   
+╚═╝     ╚══════╝╚═╝  ╚═╝╚═╝╚═════╝  ╚═════╝    ╚═╝   
+</pre>
 
-### `PERIDOT CLI v0.1.0`: Local-First Terminal Coding Agent
+### `PERIDOT CLI v0.1.0` — Local-First Sovereign Terminal Coding Agent
 
-[![STATUS](https://img.shields.io/badge/VERSION-v0.1.0-00FF19?style=for-the-badge&labelColor=0a0a0a)](CHANGELOG.md)
-[![ZERO_DEPS](https://img.shields.io/badge/CRATES.IO-ZERO_DEPS-8C87C9?style=for-the-badge&labelColor=0a0a0a)](Cargo.toml)
+[![VERSION](https://img.shields.io/badge/VERSION-v0.1.0-00FF19?style=for-the-badge&labelColor=0a0a0a)](CHANGELOG.md)
+[![ZERO_DEPS](https://img.shields.io/badge/CRATES.IO-ZERO__DEPS-8C87C9?style=for-the-badge&labelColor=0a0a0a)](Cargo.toml)
 [![TELEMETRY](https://img.shields.io/badge/TELEMETRY-ZERO-EF2D56?style=for-the-badge&labelColor=0a0a0a)](SECURITY.md)
-[![LICENSE](https://img.shields.io/badge/LICENSE-MIT-F19143?style=for-the-badge&labelColor=0a0a0a)](LICENSE)
+[![MSRV](https://img.shields.io/badge/RUST-1.77%2B-F19143?style=for-the-badge&labelColor=0a0a0a)](Cargo.toml)
+[![SKILLS](https://img.shields.io/badge/SKILLS-52__BUNDLED-748E54?style=for-the-badge&labelColor=0a0a0a)](skills/)
+[![LICENSE](https://img.shields.io/badge/LICENSE-MIT-A18276?style=for-the-badge&labelColor=0a0a0a)](LICENSE)
 
-**Engineered by [uncoalesced](https://github.com/uncoalesced)**
+**Companion to [Peridot](https://github.com/uncoalesced/peridot)** · **Package: [crates.io/crates/peridot-cli](https://crates.io/crates/peridot-cli)** (offline source build; zero external crate dependencies) · **Engineered by [uncoalesced](https://github.com/uncoalesced)**
 
-*A zero-dependency Rust coding agent (`peridot` / `prdt`) for Windows, Linux, macOS, and Android Termux with local GPU inference (`llama-server`), cloud API orchestration, project memory (`pmem`), and 100% on-device persona and skill learning.*
+*A zero-dependency Rust coding agent (`peridot` / `prdt`) engineered for instant startup, sub-100ms local dispatch, zero telemetry, zero censorship, and full-spectrum hardware from 2 GB Edge devices to 1 TB+ unified-memory multi-GPU clusters — across Windows, Linux, macOS, and Android Termux.*
 
 </div>
 
 ---
 
-## Why We Built Peridot CLI
+## Why Peridot CLI
 
-Most terminal coding agents pull in Node.js, Python virtual environments, or dozens of third-party crates, phone home for analytics, and bloat system prompts before a local 8 GB GPU generates one token. We wanted a small binary that compiles offline with Rust `std` alone, starts instantly, keeps every byte on-device when running local models, and improves alongside you over time without silently rewriting its own rules.
+Most terminal coding agents drag in Node.js, Python virtual environments, or hundreds of third-party crates, phone home for analytics, choke local hardware with bloated prompts, and stall before a single token is generated.
 
-### Architecture
+**Peridot CLI takes the opposite engineering stance:**
 
-Peridot CLI splits across seven offline workspace crates (`Cargo.toml`, Rust 1.77+):
+- **Zero `crates.io` dependencies:** Compiles offline with Rust `std` alone (MSRV `1.77+`). No transitive supply-chain surface, no telemetry SDKs, no hidden update pings.
+- **Built for speed (`< 100ms` local dispatch cap):** Preprompt assembly across **256 situational scenarios**, permission lattice checks, binary inspection, and paste/UI operations stay strictly under `100ms` on local hardware so your machine — not the harness — sets the pace.
+- **2 GB Edge to 1 TB+ ClusterUltra:** Automatically profiles RAM, VRAM, unified memory, and GPU count (`~/.prdt/hardware.json`) to tune slot concurrency (`-np`), multi-instance local model pools (`[engine.instances.<name>]`), context budgets, and Hugging Face / Hugging Bay recommendations — including **uncensored / abliterated / arbitrary model IDs**.
+- **True bidirectional orchestration:** Local models can call cloud APIs when needed, and cloud models can delegate subtasks to local GPUs or parallel subagent DAGs respecting exact VRAM limits.
+- **Full-stack local capability:** Built-in repo-scoped project memory (`pmem` + `pmem-mcp`), SHA-256 checkpoints & rollback (`/undo --changes`), verification gate, flight recorder, model arena, LSP adapter, MCP client, native zero-dep **Agent Wire** (`wire_search` / `wire_feed` / `wire_read` / `wire_cite` / `wire_run`), complete **`sd-server` / `sd-cli` / OpenVideoHarness / `cinetic`** media suite (diffusion ON by default with opt-out during setup), **52 bundled skills**, and Claude CLI-style `[Pasted text #1]` / `[Image #1]` copy-paste chips (`Alt+V` / `Option+V`).
+- **Zero telemetry:** When running local engines or `[cloud] enabled = false`, zero bytes leave your machine.
+
+---
+
+## System Architecture
+
+```text
++------------------------------------------------------------------------------+
+|                            PERIDOT CLI  (v0.1.0)                             |
+|                Rust std-only · 7 workspace crates · 0 deps                   |
++------------------------------------------------------------------------------+
+|  [TUI / CLI]  peridot / prdt  ·  Win32 + POSIX termios + Kitty CSI-u macOS   |
+|               [Pasted text #1] / [Image #1] chips  ·  Sandy Shores + Custom  |
+|               /onboarding  ·  /setup  ·  /tips (default ON)  ·  /export HTML |
++------------------------------------+-----------------------------------------+
+                                     |
+        +----------------------------+----------------------------+
+        v                            v                            v
++---------------+          +------------------+          +----------------+
+| crates/agent  |          |  crates/tools    |          |  crates/llm    |
+|---------------|          |------------------|          |----------------|
+| 256 scenarios |          | sandbox r/w/edit |          | loopback TCP   |
+| Ponytail core |          | SHA-256 ckpt     |          | curl stdin cfg |
+| verify gate   |          | bash / hooks     |          | OpenAI / Anth  |
+| flight record |          | MCP + LSP stdio  |          | Gemini / NIM   |
+| HEART/MIND/   |          | sd-server / OVH  |          | Multimodal img |
+| USER learning |          | Agent Wire (*)   |          | router + retry |
++-------+-------+          +--------+---------+          +--------+-------+
+        |                           |                             |
+        +-------------+-------------+                             |
+                      v                                           v
+            +-------------------+                        +------------------+
+            |  crates/pmem      |                        |  crates/json     |
+            |  crates/pmem-mcp  |                        |  (pjson std)     |
+            +-------------------+                        +------------------+
+            AST + git co-change + BM25 + PPR             Zero-dep JSON I/O
+```
+
+### Orchestrator & Bidirectional Dispatch
+
+```text
+   User Prompt / [Pasted text #1] / [Image #1]
+                       |
+                       v
+        +-----------------------------+
+        |  Primary Model (Local/Cloud)|  <-- ~/.prdt/hardware.json (2GB -> 1TB+)
+        +--+----------+------------+--+
+           |          |            |
+   delegate|   subagent DAG   wire_* (opt-in, off when cloud=false)
+           v          v            v
+   +-------------+  +-------+  +-------------------------------+
+   | Local Pool  |  | Kahn  |  | SSRF Guard + Stealth-Unicode  |
+   | llama-server|  | Pool  |  | Strip + UNTRUSTED_DATA Shield |
+   | strata-poly |  | (1-N) |  | HN / Reddit / GH / arXiv/ RSS |
+   +-------------+  +-------+  +-------------------------------+
+```
+
+### Terminal UI Preview
+
+```text
++------------------------------------------------------------------------------+
+|  PERIDOT v0.1.0  ·  local/llama-server  ·  [auto]  ·  sandy-shores / peridot |
++------------------------------------------------------------------------------+
+|  > Analyze [Pasted text #1] and fix the bug shown in [Image #1]              |
+|  Tip: Press Up to inspect/edit [Pasted text #1], or Alt+V / Option+V image.  |
+|       To turn off tips, enter /tip off or /tip disable.                      |
++------------------------------------------------------------------------------+
+|  Shift+Tab mode  ·  Ctrl+V / Cmd+V text  ·  Alt+V / Option+V image  ·  /help |
++------------------------------------------------------------------------------+
+```
+
+### Workspace Crates
 
 | Crate | Responsibility |
 |---|---|
 | `crates/json` (`pjson`) | Zero-dependency JSON parser and deterministic serializer |
-| `crates/llm` | Loopback HTTP (`127.0.0.1`) via `std::net::TcpStream` and cloud HTTPS via `curl` / `curl.exe` stdin config |
-| `crates/tools` | Sandboxed `read`, `write`, `edit`, `bash`, `grep`, `ls`, `find`, `plan`, `recall`, `memory_write`, `local_model`, `persona_memory`, `skill_manage`, `session_search` |
-| `crates/agent` | Multi-turn loop, JSONL session branching, `HEART.md` / `MIND.md` / `USER.md` learning, `.usage.json` skill curation, `AGENTS.md` multi-root discovery |
+| `crates/llm` | Loopback HTTP (`127.0.0.1`) via `std::net::TcpStream`, cloud HTTPS via `curl`/`curl.exe` stdin config, multimodal `ImagePart`, capability router, fallback & secret scrubber |
+| `crates/tools` | Sandboxed `read`/`write`/`edit`/`bash`/`grep`/`ls`/`find`, SHA-256 checkpoints, hooks, `rea` binary inspector, MCP client, LSP adapter, full `sd-server`/`sd-cli`/OVH media suite, native **Agent Wire** |
+| `crates/agent` | Multi-turn loop, 256-scenario preprompt engine, Ponytail discipline core, verification gate, flight recorder, JSONL sessions, `HEART.md`/`MIND.md`/`USER.md`, 52 bundled skills |
 | `crates/pmem` | Repo-scoped project memory: AST/symbol indexer, git co-change graph, BM25 + Personalized PageRank RRF, `.pmd` verification |
 | `crates/pmem-mcp` | Stdio JSON-RPC MCP server exposing `pmem` to external clients |
-| `crates/pcli` | `peridot` binary, interactive terminal UI (`Win32` + POSIX `termios`), setup wizard, `doctor`, and `llama-server` auto-loader |
+| `crates/pcli` | `peridot`/`prdt` binary, TUI (`Win32` + POSIX `termios` + Kitty CSI-u), hardware profiler (`2 GB–1 TB+`), HF/Hugging Bay hub, `setup` vs `onboarding`, `/tips`, paste chips, `Sandy Shores` + custom 5-hex themes |
 
 ---
 
-## Quick Install
+## Quick Install (`<= 10` Clicks)
 
-### Windows (PowerShell)
+Every installer is platform-specific, zero-telemetry, served over hardened HTTPS (`https://uncoalesced.com` with SHA-256 integrity headers), and includes a direct **GitHub raw** fallback command if you prefer bypassing the gateway. Every single command below is in its own 1-click copyable block.
 
-1. Install Rust `1.77+` (`rustup`) with the Visual Studio C++ Build Tools workload (`x64` or `ARM64`).
-2. Run the installer in PowerShell:
+<details>
+<summary><b>Windows (PowerShell · CMD · Win+R)</b></summary>
 
+**Option A — PowerShell (recommended):**
+```powershell
+curl.exe -fsSL https://uncoalesced.com/install.ps1 | powershell -NoProfile -Command -
+```
+
+**Option B — Command Prompt (CMD):**
+```cmd
+curl.exe -fsSL https://uncoalesced.com/install.cmd -o "%TEMP%\peridot.cmd" && "%TEMP%\peridot.cmd"
+```
+
+**Option C — `Win + R` Run Dialog (paste & press Enter):**
+```cmd
+cmd /c curl.exe -fsSL https://uncoalesced.com/install.cmd -o "%TEMP%\peridot.cmd" && "%TEMP%\peridot.cmd"
+```
+
+**Direct GitHub Raw Fallback (PowerShell):**
 ```powershell
 curl.exe -fsSL https://raw.githubusercontent.com/uncoalesced/PeridotCLI/main/scripts/install.ps1 | powershell -NoProfile -Command -
 ```
 
-3. Open a new shell and run `peridot setup` followed by `peridot doctor`.
+Detailed guide: [docs/WINDOWS_INSTALLATION_GUIDE.md](docs/WINDOWS_INSTALLATION_GUIDE.md)
 
-For a more detailed installation guide look at [WINDOWS_INSTALLATION_GUIDE.md](docs/WINDOWS_INSTALLATION_GUIDE.md).
+</details>
 
-### Linux (All Distros)
+<details>
+<summary><b>Linux (Auto-Distro Detection: Debian/Ubuntu, Fedora, Arch, Alpine, openSUSE, NixOS)</b></summary>
 
-1. Install Rust `1.77+`, `git`, `curl`, and a C compiler/linker from your distribution package manager.
-2. Run the POSIX installer:
-
+**Primary installer (`uncoalesced.com`):**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/uncoalesced/PeridotCLI/main/scripts/install.sh | sh
+curl -fsSL https://uncoalesced.com/install-linux.sh | sh
 ```
 
-3. Add `~/.prdt/bin` to your shell `PATH` (`~/.bashrc`, `~/.zshrc`, or `config.fish`) and run `peridot setup`.
+**Universal dispatcher:**
+```sh
+curl -fsSL https://uncoalesced.com/install.sh | sh
+```
 
-For a more detailed installation guide look at [LINUX_INSTALLATION_GUIDE.md](docs/LINUX_INSTALLATION_GUIDE.md).
+**Direct GitHub Raw Fallback:**
+```sh
+curl -fsSL https://raw.githubusercontent.com/uncoalesced/PeridotCLI/main/scripts/install-linux.sh | sh
+```
 
-### macOS (Apple Silicon & Intel)
+**Add to `PATH` (if not already present):**
+```sh
+export PATH="$HOME/.prdt/bin:$PATH"
+```
 
-1. Install Xcode Command Line Tools (`xcode-select --install`) and Rust `1.77+` (`brew install rust curl` or `rustup`).
-2. Run `curl -fsSL https://raw.githubusercontent.com/uncoalesced/PeridotCLI/main/scripts/install.sh | sh`.
-3. Add `export PATH="$HOME/.prdt/bin:$PATH"` to `~/.zshrc`, open a new terminal, and run `peridot setup`.
+Detailed guide: [docs/LINUX_INSTALLATION_GUIDE.md](docs/LINUX_INSTALLATION_GUIDE.md)
 
-For a more detailed installation guide look at [MACOS_INSTALLATION_GUIDE.md](docs/MACOS_INSTALLATION_GUIDE.md).
+</details>
 
-### Android (Termux)
+<details>
+<summary><b>macOS (Apple Silicon & Intel — separate copyable steps)</b></summary>
 
-1. Install Termux (F-Droid/GitHub release) and run `pkg update && pkg upgrade -y && pkg install -y rust git curl termux-api`.
-2. Run `curl -fsSL https://raw.githubusercontent.com/uncoalesced/PeridotCLI/main/scripts/install.sh | sh` (places binaries in `$PREFIX/bin`).
-3. Run `peridot setup` (or `sh ./scripts/termux-demo.sh` inside a local clone).
+**Step 1 — Install Xcode Command Line Tools:**
+```sh
+xcode-select --install
+```
 
-For a more detailed installation guide look at [ANDROID_INSTALLATION_GUIDE.md](docs/ANDROID_INSTALLATION_GUIDE.md) and [docs/TERMUX.md](docs/TERMUX.md).
+**Step 2a — Install Rust, git & curl via Homebrew:**
+```sh
+brew install rust git curl
+```
 
-### Home Directory Layout
+**Step 2b — Or install Rust via `rustup` (if you don't use Homebrew):**
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
 
-After building (`cargo test --workspace`) or installing, Peridot keeps state under `~/.prdt` (`%USERPROFILE%\.prdt` on Windows, overridable via `PERIDOT_HOME`):
+**Step 3 — Optional clipboard image helper (`Option+V` image paste):**
+```sh
+brew install pngpaste
+```
+
+**Step 4 — Run the macOS installer (`uncoalesced.com`):**
+```sh
+curl -fsSL https://uncoalesced.com/install-macos.sh | sh
+```
+
+**Direct GitHub Raw Fallback:**
+```sh
+curl -fsSL https://raw.githubusercontent.com/uncoalesced/PeridotCLI/main/scripts/install-macos.sh | sh
+```
+
+**Step 5 — Add to `PATH` (`~/.zshrc`):**
+```sh
+echo 'export PATH="$HOME/.prdt/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+```
+
+Detailed guide: [docs/MACOS_INSTALLATION_GUIDE.md](docs/MACOS_INSTALLATION_GUIDE.md)
+
+</details>
+
+<details>
+<summary><b>Android (Termux — F-Droid / GitHub release)</b></summary>
+
+**Step 1 — Update Termux packages & install Rust, git, curl, Termux API:**
+```sh
+pkg update && pkg upgrade -y && pkg install -y rust git curl termux-api
+```
+
+**Step 2 — Run the Termux installer (`$PREFIX/bin`):**
+```sh
+curl -fsSL https://uncoalesced.com/install-termux.sh | sh
+```
+
+**Direct GitHub Raw Fallback:**
+```sh
+curl -fsSL https://raw.githubusercontent.com/uncoalesced/PeridotCLI/main/scripts/install-termux.sh | sh
+```
+
+Detailed guide: [docs/ANDROID_INSTALLATION_GUIDE.md](docs/ANDROID_INSTALLATION_GUIDE.md) and [docs/TERMUX.md](docs/TERMUX.md)
+
+</details>
+
+---
+
+## Onboarding vs Setup (Keyboard-Only)
+
+Peridot splits environment setup from personal preferences so you can run either flow without touching your mouse:
+
+```sh
+peridot onboarding      # 12-role profile, local/cloud/hybrid, hidden API keys, optional Agent Wire,
+                        # keyboard checkbox picker (Space/Enter) for per-repo skills & plugins,
+                        # theme picker (incl. Sandy Shores & +custom), and contextual tips
+peridot setup           # Hardware profiler -> ~/.prdt/hardware.json (2 GB -> 1 TB+), .prdt dirs,
+                        # folder trust explanation, diffusion opt-out (ON by default), model hub, plugins
+peridot doctor --hw     # Inspect hardware tier, VRAM/RAM, engines, plugins, keys, zero telemetry
+```
+
+### Contextual Tips (Default ON)
+
+First-time users automatically receive concise, non-intrusive tips pointing to the fastest keyboard shortcuts and commands. Every tip ends with:
+
+> `To turn off tips, enter /tip off or /tip disable.`
+
+Toggle anytime with `/tips`, `/tip on`, `/tip off`, `/tip enable`, `/tip disable`, or `/tip list`.
+
+---
+
+## Key Features & Commands
+
+| Area | Commands |
+|---|---|
+| **Models & Hub (incl. Uncensored)** | `peridot models recommend`, `peridot models search --uncensored <q>`, `peridot models pull <id>`, `/model local` |
+| **Agent Wire (Live Web / Reddit / HN / arXiv)** | `peridot wire status\|search\|feed\|read\|cite`, `/wire on\|off` (auto-disabled when `[cloud] enabled = false`) |
+| **Media Suite (`sd-server` / OVH / `cinetic`)** | `peridot media doctor\|models\|image\|video\|ovh-init\|ovh-check\|ovh-serve` (diffusion ON by default) |
+| **Checkpoints & Verification** | `/checkpoints`, `/diff`, `/restore`, `/undo --changes`, `peridot verify [--strict] [--json]` |
+| **Orchestration & Arena** | `peridot arena`, `peridot run`, bidirectional `delegate` & Kahn-validated parallel `subagent` DAGs |
+| **Context & Discipline** | `/context`, `/compact`, `/ponytail [off\|lite\|full\|ultra\|review\|audit]`, `/debt` |
+| **Themes & Export** | `/theme sandy-shores` (light mode), `/theme custom` (5-hex builder saved in `~/.prdt/themes/`), `/export --html [file]` |
+| **Paste & macOS Ergonomics** | `Ctrl+V`/`Cmd+V` -> `[Pasted text #1]` (Up to inspect/edit), `Alt+V`/`Option+V` -> `[Image #1]`, `Shift+Tab` mode |
+
+---
+
+## Home Directory Layout
+
+Peridot keeps all local state under `~/.prdt` (`%USERPROFILE%\.prdt` on Windows, overridable via `PERIDOT_HOME`):
 
 ```text
 ~/.prdt/
-  config.toml         # non-secret settings (refuses secret-like keys)
+  config.toml         # non-secret settings (rejects api_key / secret / token keys)
+  hardware.json       # detected 2 GB Edge -> 1 TB+ ClusterUltra capability profile
   HEART.md            # optional user-editable behavior spec
-  USER.md             # optional user profile (1,400 chars in learning / 4 KB cap)
-  memories/
-    MIND.md           # cross-project instincts and durable facts (2,200 char budget)
-  skills/
-    .usage.json       # skill usage counts, pins, and 14d/30d stale/archive tracking
+  USER.md             # 12-role profile (4 KB cap)
+  memories/MIND.md    # cross-project instincts and durable facts
+  skills/             # 52 bundled SKILL.md modules + .usage.json tracking
   plugins/            # local extensions
+  themes/             # user-created 5-hex custom themes (<name>.toml)
   memory/             # global project registry (projects.txt)
   sessions/           # resumable & branchable JSONL transcripts
+  traces/             # opt-in redacted flight recorder traces (sibling of sessions/)
   tmp/                # scratch logs and local engine output
 ```
 
 ---
 
-## Onboarding (`peridot setup`)
-
-Run the guided wizard to choose local-only offline execution, hybrid cloud + local GPU offload, or a full walkthrough with arrow-key selection (and automatic numbered stdin fallback when piped):
+## Building from Source
 
 ```sh
-peridot setup           # full onboarding wizard (mode, model/keys, skills, 12-role profile, theme)
-peridot setup model     # switch provider, model, or API key
-peridot setup skills    # install SKILL.md modules from GitHub (owner/repo)
-peridot setup profile   # configure USER.md with name and role
-peridot doctor          # check .prdt layout, binaries, keys, a11y flags, and zero telemetry
-peridot config          # print active config path and values
+git clone https://github.com/uncoalesced/PeridotCLI.git
+cd PeridotCLI
+cargo test --workspace --locked
+cargo build --release --workspace --locked
 ```
 
 ---
 
-## Interactive Terminal (`peridot` / `prdt`)
+## Documentation & Policies
 
-Launch `peridot` (or `prdt`) inside any project directory:
+- [CHANGELOG.md](CHANGELOG.md) — Release history
+- [PRIVACY.md](PRIVACY.md) — Zero-telemetry guarantee (`mail@uncoalesced.com`)
+- [SECURITY.md](SECURITY.md) — Security policy & reporting (`mail@uncoalesced.com`)
+- [ACCESSIBILITY.md](ACCESSIBILITY.md) — `NO_COLOR`, reduced motion, screen-reader friendliness
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Community standards
+- [docs/MEMORY.md](docs/MEMORY.md) · [docs/SESSIONS.md](docs/SESSIONS.md) · [docs/TERMUX.md](docs/TERMUX.md)
 
-```sh
-peridot
-peridot --provider llama-server --cd ~/src/my-repo
-peridot --provider nim --cd E:\MyProject --add-dir E:\SharedLibs
-peridot --plan --resume <session-id>
-```
+## License
 
-The interactive terminal renders a 15x7 hexagonal Peridot crystal beside the wordmark, blinks only the single core cell every 1,750 ms (disabled under `PERIDOT_NO_BLINK=1`, `REDUCE_MOTION=1`, or `[ui] reduced_motion = true`), keeps the prompt area still, and opens a live `/` command popup as you type.
-
-### Keyboard Editing and Clipboard
-
-Works natively on Windows (`ReadConsoleInputW` + Win32 clipboard), Linux (glibc/musl `termios` + `wl-copy`/`xclip`/`xsel`), macOS (`termios` + `Option+Left/Right` + `pbcopy`/`pbpaste`), and Android Termux (`termios` + `termux-clipboard-set`/`get`), with an in-process yank buffer fallback on headless SSH:
-
-- `Shift+Tab`: cycle active `/permissions` mode (`auto` -> `manual` -> `accept-edits` -> `plan`)
-- `Ctrl+A`: select all prompt text
-- `Ctrl+C`: copy selection, clear non-empty line, or press twice on empty line to exit
-- `Ctrl+X` / `Ctrl+V`: cut and paste
-- `Ctrl+W` / `Ctrl+U` / `Ctrl+K`: delete word back, clear to start, clear to end
-- `Ctrl+L`: clear screen
-- `Ctrl+Left` / `Ctrl+Right` (or `Option+Left` / `Option+Right` on macOS), `Home`, `End`, `Delete`, `Up` / `Down` history
-
-Prompt layout defaults to a fixed 4-row bottom dock showing the active permissions, access level, provider/model, effort/thinking mode, and disclaimer (`Peridot is AI and can make mistakes, be sure to double check its outputs.`). Set `[ui] input_position = "inline"` in `config.toml` to keep the prompt inline instead.
-
-### Slash Commands
-
-| Command | Action |
-|---|---|
-| `/help` | List all interactive commands |
-| `/setup [model\|skills\|profile]` | Run onboarding wizard (`/connect` aliases `/setup model`) |
-| `/model [provider\|local\|p:m\|fav p:m]` | Interactive picker (default, `local`, up to 3 favorites, all providers), live `/models` fetch, or direct switch |
-| `/effort [level]` | Dynamic thinking & effort control per model (`fast` turns thinking off; thinking is ON by default) |
-| `/permissions [plan\|manual\|accept-edits\|auto]` | Set workflow permission mode (`Shift+Tab` cycles live) |
-| `/access [strict\|auto\|full]` | Set local shell & filesystem access tier |
-| `/provider <name>` | Switch provider (`llama-server`, `strata-poly`, `nim`, `anthropic`, `openai`, `gemini`, or custom `[providers.NAME]`) |
-| `/workspace [list\|add <dir>\|remove <dir\|idx>]` | Attach or detach up to 32 workspace folders (`/ws` alias) |
-| `/theme [name]` | Switch persistent theme (`peridot`, `uncoalesced`/`mosaic`, `obsidian`, `amber`, `phosphor`) |
-| `/skills [install <repo>\|pin <name>\|unarchive <name>]` | List, install, pin, or restore skills |
-| `/learn [topic]` | Distill the current workflow or topic into a `SKILL.md` module |
-| `/reflect` | Review the session and save durable learnings (`pmem`, `MIND.md`, or skills) |
-| `/evolve` | Group high-confidence `MIND.md` instincts into reusable skills |
-| `/memory [target]` | Run `pmem` Tier 0 router or `focus <target>` |
-| `/init` | Initialize `.peridot/memory`, `AGENTS.md`, and `USER.md` |
-| `/review` | Review uncommitted `git diff --stat` changes |
-| `/doctor` | Verify layout, engine, keys, accessibility state, and zero telemetry |
-| `/btw <question>` | Ask a one-shot side question without mutating session history |
-| `/new` / `/clear` | Start a fresh session |
-| `/undo` | Pop the last user/assistant exchange |
-| `/compact` | Summarize older turns to free context |
-| `/fork` | Branch current conversation into a new JSONL session |
-| `/export [file]` | Export conversation history as JSON inside the workspace |
-| `/reload` | Reload `config.toml`, `HEART.md`, `MIND.md`, `AGENTS.md`, `USER.md`, and skills |
-| `/sessions` | List saved sessions |
-| `/mode <read-only\|workspace-write\|yolo>` | Switch tool permission mode |
-| `/exit` / `/quit` (or bare `exit` / `quit`) | Exit Peridot CLI |
-
----
-
-## 100% On-Device Learning and Memory
-
-We separate repo context, cross-project instincts, and behavior rules into distinct files so one project never crowds out another and old notes do not corrupt fresh runs:
-
-1. **`HEART.md` (`~/.prdt/HEART.md`):** Optional behavior spec loaded at the start of the system prompt (defaults to a short, direct, zero-filler spec). Workspace repositories cannot override it.
-2. **`MIND.md` (`~/.prdt/memories/MIND.md`) and `USER.md` (`~/.prdt/USER.md`):**
-   - Loaded as a frozen snapshot at session start so prompt and KV caches stay warm across turns (`/reload` refreshes on demand).
-   - Stored as `§`-delimited declarative entries (`2,200` char cap for `MIND.md`, `1,400` char cap for `USER.md`).
-   - Supports optional instinct tags (`[domain=rust conf=0.90] ...`). When `MIND.md` reaches its budget, `persona_memory` drops the lowest-confidence (tie-break: oldest) entry first rather than failing writes.
-   - Rejects empty filler (`"nothing to save"`), near-duplicates (`>= 75%` token overlap, prompting `patch`), secret key patterns, and invisible/bidi Unicode characters.
-3. **Self-Patching Skills (`skill_manage` + `.usage.json`):**
-   - Agents create new `SKILL.md` modules (max `80` chars for catalog descriptions) and supporting `references/`, `templates/`, or `scripts/` files, or patch existing skills when they hit new environment pitfalls.
-   - `.usage.json` tracks usage and auto-archives unused non-pinned agent-created skills after 30 days (`14` days stale) so prompt budgets stay lean on small local GPUs.
-4. **Offline Cross-Session Recall (`session_search`):** Searches `~/.prdt/sessions/*.jsonl` locally without SQLite or external embeddings.
-5. **Repo-Scoped Project Memory (`pmem`):** Code structure, git co-change graphs, BM25 + PageRank RRF recall, and `.pmd` freshness verification live inside `<repo>/.peridot/memory/`. See [docs/MEMORY.md](docs/MEMORY.md).
-
-By default, `[learning] write_approval = true` prompts `[approve] [y/N]` before any `persona_memory` or `skill_manage` write lands on disk.
-
----
-
-## Multi-Folder Workspaces and Built-In Skills
-
-Attach up to `32` workspaces at launch (`--cd` + repeatable `--add-dir`), via `peridot workspace add <dir>`, or live with `/workspace add <dir>`. Tools resolve paths across all attached roots, and `project_docs_multi` loads deduplicated `AGENTS.md` files from each root.
-
-Twenty-four built-in skills ship in `skills/` covering code review, debugging, project memory, multi-workspace tasks, Obsidian vaults, documents (`docx`, `pdf`, `pptx`, `xlsx`), UI/canvas design, MCP servers, web testing, and `uncoalesced` brand styling. See [skills/README.md](skills/README.md) for the complete index.
-
----
-
-## Local GPU, Hybrid Cloud, and 100% Offline Mode
-
-- **100% On-Device Mode:** Set `[cloud] enabled = false` (chosen automatically by `Local GPU Only` and `Minimal Offline` in `peridot setup`) and use `--provider llama-server` or `strata-poly`. Peridot talks only to `http://127.0.0.1:<port>` over `std::net::TcpStream` and makes zero outbound internet requests.
-- **Hybrid Mode (`nim` + `local_model`):** Cloud orchestrators (`nim`, `anthropic`, `openai`, `gemini`) stay active while `local_model` lazily starts `llama-server` on demand for local boilerplate, extraction, or summarization.
-
----
-
-## Headless Execution and MCP (`pmem-mcp`)
-
-```sh
-peridot exec --provider llama-server "summarize crates/pmem"
-peridot exec --plan "audit this repository"
-peridot exec --resume <id>@e3 "try another approach"
-peridot sessions
-peridot memory status
-```
-
-`pmem-mcp` exposes `peridot_memory_recall`, `peridot_memory_focus`, `peridot_memory_query`, `peridot_memory_trace`, `peridot_memory_write`, `peridot_memory_status`, and `peridot_memory_compact` over stdio JSON-RPC (`docs/SESSIONS.md`, `docs/MEMORY.md`).
-
----
-
-## Honest Trade-Offs and Platform Status
-
-- **Live platform verification:** Full unit tests (`119` tests across 7 crates) and release builds ran on Windows x86_64. Linux (`x86_64-unknown-linux-gnu`) and macOS (`aarch64-apple-darwin`) targets compile cleanly with `cargo check --workspace --tests`; live PTY testing on Linux, macOS, and Android Termux depends on native target runs or GitHub Actions CI.
-- **API keys on Unix:** Unlike Windows (which persists keys in User Environment variables), `peridot setup` on Linux, macOS, and Termux sets the key for the active process and prints an `export` line for your shell rc file rather than writing plain-text keys to dotfiles.
-
----
-
-## Documentation and Policies
-
-- [Privacy Policy](PRIVACY.md): zero telemetry, loopback local execution, explicit Cloud API boundary, key scrubbing, and deletion controls
-- [Security Policy](SECURITY.md): airgap guarantees, credential handling, and vulnerability reporting
-- [Accessibility Statement](ACCESSIBILITY.md): `NO_COLOR`, reduced motion, keyboard navigation, and current limitations
-- [Contributing Guide](CONTRIBUTING.md): offline build rules, testing, and PR expectations
-- [Code of Conduct](CODE_OF_CONDUCT.md): community standards and enforcement
-- [Changelog](CHANGELOG.md): release notes for `v0.1.0`
-- [Android / Termux Guide](docs/TERMUX.md): building and running Peridot on Android Termux
-- [License (MIT)](LICENSE): Copyright (c) 2026 uncoalesced
+MIT — Engineered by [uncoalesced](https://github.com/uncoalesced). Contact: `mail@uncoalesced.com`.

@@ -27,7 +27,9 @@ pub const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd { name: "/effort", desc: "Set model thinking & effort (/effort fast|low|medium|high|max)" },
     SlashCmd { name: "/permissions", desc: "Set workflow permissions (plan | manual | accept-edits | auto)" },
     SlashCmd { name: "/access", desc: "Set local shell/file access (strict | auto | full)" },
-    SlashCmd { name: "/setup", desc: "Run Peridot onboarding wizard [model|skills|profile]" },
+    SlashCmd { name: "/setup", desc: "Hardware scan, .prdt dirs, folder trust, diffusion opt-out, models, plugins" },
+    SlashCmd { name: "/onboarding", desc: "Keyboard-only personalization: 12 roles, keys, Agent Wire, repo skills, theme & tips" },
+    SlashCmd { name: "/tips", desc: "Toggle or list contextual tips (/tip on|off|enable|disable|list)" },
     SlashCmd { name: "/connect", desc: "Connect a model provider & API key" },
     SlashCmd { name: "/provider", desc: "Switch provider (llama-server, strata-poly, nim, anthropic, openai, gemini)" },
     SlashCmd { name: "/workspace", desc: "Manage attached workspace folders (list | add <dir> | remove <dir>)" },
@@ -2971,6 +2973,10 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
 
     let mut blink_star = false;
     let mut paste_store = PasteStore::new();
+    let mut tip_engine = crate::tips::TipEngine::default();
+    if let Some(msg) = tip_engine.maybe_tip(&cfg, "startup") {
+        println!("{}{msg}{}", p.muted, p.reset);
+    }
     loop {
         let (_, cur_h) = platform_console::terminal_size();
         scroll_guard.sync(bottom_dock && setup::is_stdin_tty() && !p.reset.is_empty(), cur_h);
@@ -3574,6 +3580,36 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
                     },
                 },
+                "/onboarding" => {
+                    if let Err(e) = setup::run_onboarding(&canon_root) {
+                        println!("{}[error]{} {}", p.error, p.reset, term_safe(&e));
+                    } else {
+                        cfg = crate::load_config();
+                        if let Some((resolved, pal)) = get(&cfg, "ui.theme").as_deref().and_then(theme::resolve_active_palette) {
+                            theme_name = resolved;
+                            p = pal;
+                        }
+                    }
+                }
+                "/tips" | "/tip" => match arg1 {
+                    Some("off") | Some("disable") => {
+                        crate::tips::set_tips_enabled(&mut cfg, false);
+                        let _ = home::write_config(&cfg);
+                        println!("{}[tips]{} disabled (re-enable anytime with /tip on)", p.muted, p.reset);
+                    }
+                    Some("on") | Some("enable") => {
+                        crate::tips::set_tips_enabled(&mut cfg, true);
+                        let _ = home::write_config(&cfg);
+                        println!("{}[tips]{} enabled. {}", p.accent, p.reset, crate::tips::OPT_OUT_FOOTER);
+                    }
+                    Some("list") | Some("all") => {
+                        println!("{}{}{}", p.muted, crate::tips::TipEngine::format_all(), p.reset);
+                    }
+                    _ => {
+                        let on = crate::tips::tips_enabled(&cfg);
+                        println!("{}[tips]{} enabled={on}. {}", p.accent, p.reset, crate::tips::OPT_OUT_FOOTER);
+                    }
+                },
                 "/setup" | "/connect" => {
                     let sec = if cmd == "/connect" { Some("model") } else { arg1 };
                     if let Err(e) = setup::run_wizard(sec, &canon_root) {
@@ -3939,6 +3975,9 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
         let (expanded_input, pasted_images) = paste_store.expand(&input);
         paste_store.clear();
         execute_agent_turn_with_images(&expanded_input, &pasted_images, &tc, &mut runtime, &mut history, &mut session, &mut session_tool_calls, &mut next_compact_hint_at, &mut usage_tracker);
+        if let Some(msg) = tip_engine.maybe_tip(&cfg, "turn") {
+            println!("{}{msg}{}", p.muted, p.reset);
+        }
         if cfg!(not(windows)) {
             gem_pos = None;
         }
