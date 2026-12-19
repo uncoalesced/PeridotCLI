@@ -1628,16 +1628,7 @@ pub fn resolve_model_shortcut(
 }
 
 /// Audit #5: Clear provider-specific raw blocks when switching between providers so Anthropic/Gemini never collide.
-pub fn sanitize_history_on_provider_switch(history: &mut [Message], old_kind: &str, new_kind: &str) {
-    if old_kind == new_kind {
-        return;
-    }
-    for m in history.iter_mut() {
-        if let Message::Assistant { raw, .. } = m {
-            *raw = None;
-        }
-    }
-}
+pub use llm::sanitize_history_on_provider_switch;
 
 /// Audit #6: Choose a compaction boundary that keeps every `ToolUse -> ToolResults` pair intact.
 pub fn safe_compact_split(history: &[Message], keep_tail: usize) -> usize {
@@ -2244,19 +2235,29 @@ fn execute_agent_turn(
         let _ = ctx.add_root(r);
     }
     let is_local = engine::is_local_kind(&runtime.kind);
+    let has_delegate = engine::has_distinct_delegate_role(
+        tc.cfg,
+        &runtime.provider_name,
+        &runtime.kind,
+        runtime.model.as_deref(),
+    );
     crate::wire_ctx_handlers(
         &mut ctx,
         tc.cfg,
         tc.mem_cfg,
         !is_local,
+        has_delegate,
         Some(Rc::clone(&tc.shared_local_engine)),
+        None,
     );
 
     let skills_cat = agent::skills::format_catalog(tc.discovered_skills, is_local);
-    let mut tool_list = agent::tool_specs(on_cfg(tc.cfg, "tools.extra"));
-    if is_local {
-        tool_list.retain(|t| t.name != "local_model");
-    }
+    let tool_list = crate::build_tool_specs(
+        tc.cfg,
+        &runtime.provider_name,
+        &runtime.kind,
+        runtime.model.as_deref(),
+    );
 
     let hist_before = history.len();
     let prompt_msg = Message::User(prompt_text.to_string());
@@ -2316,6 +2317,18 @@ fn execute_agent_turn(
         }
         agent::Event::ToolResult { .. } => {
             pending_skill_read = None;
+        }
+        agent::Event::Fallback { from, to, reason } => {
+            eprintln!(
+                "  {}│{} {}[fallback]{} {} -> {} ({})",
+                p.secondary,
+                p.reset,
+                p.muted,
+                p.reset,
+                term_safe(from),
+                term_safe(to),
+                term_safe(reason)
+            );
         }
         agent::Event::Usage { input, output, cached_input, .. } => {
             usage_tracker.record(*input, *output, *cached_input);
@@ -2689,10 +2702,12 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                 "/context" => {
                     let is_local = engine::is_local_kind(&runtime.kind);
                     let skills_cat = agent::skills::format_catalog(&discovered_skills, is_local);
-                    let mut tool_list = agent::tool_specs(on_cfg(&cfg, "tools.extra"));
-                    if is_local {
-                        tool_list.retain(|t| t.name != "local_model");
-                    }
+                    let tool_list = crate::build_tool_specs(
+                        &cfg,
+                        &runtime.provider_name,
+                        &runtime.kind,
+                        runtime.model.as_deref(),
+                    );
                     let report = format_context_report(
                         arg1,
                         arg2,
@@ -2715,37 +2730,80 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                 "/compact" => {
                     if history.len() <= 2 {
                         println!("{}[compact]{} history already short ({} messages)", p.muted, p.reset, history.len());
-                    } else if let Some(ref provider) = runtime.provider {
-                        let split = safe_compact_split(&history, 2);
-                        if split == 0 {
-                            println!("{}[compact]{} nothing older to summarize cleanly yet", p.muted, p.reset);
-                        } else {
-                            let older = export_history_json(&history[..split]);
-                            let req = llm::ChatRequest {
-                                system: "Summarize the conversation below concisely for continuing work. Preserve file paths, decisions, and open tasks.".into(),
-                                messages: vec![Message::User(older)],
-                                tools: Vec::new(),
-                                max_tokens: 1024,
-                                effort: Some("fast".into()),
-                                thinking: false,
-                            };
-                            match provider.chat(&req) {
-                                Ok(resp) => {
-                                    apply_compaction(&mut history, split, &resp.text);
-                                    session = None;
-                                    println!("{}[compact]{} compressed earlier turns (kept {} messages)", p.accent, p.reset, history.len());
-                                }
-                                Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e.to_string())),
-                            }
-                        }
                     } else {
-                        let split = safe_compact_split(&history, 4);
-                        if split > 0 {
-                            let keep = history.split_off(split);
-                            history = keep;
-                            session = None;
+                        let split = safe_compact_split(&history, 2);
+                        let cloud_enabled = on_cfg(&cfg, "cloud.enabled");
+                        let has_valid_summarizer = llm::router::RouterConfig::from_config(&cfg)
+                            .roles
+                            .get("summarizer")
+                            .is_some_and(|t| engine::is_target_valid_and_allowed(&cfg, t, cloud_enabled));
+                        if has_valid_summarizer || runtime.provider.is_some() {
+                            if split == 0 {
+                                println!("{}[compact]{} nothing older to summarize cleanly yet", p.muted, p.reset);
+                            } else {
+                                let older = export_history_json(&history[..split]);
+                                let req = llm::ChatRequest {
+                                    system: "Summarize the conversation below concisely for continuing work. Preserve file paths, decisions, and open tasks.".into(),
+                                    messages: vec![Message::User(older)],
+                                    tools: Vec::new(),
+                                    max_tokens: 1024,
+                                    effort: Some("fast".into()),
+                                    thinking: false,
+                                };
+                                let mut on_fb = |from: &str, to: &str, reason: &str| {
+                                    eprintln!(
+                                        "  {}│{} {}[fallback]{} {} -> {} ({})",
+                                        p.secondary,
+                                        p.reset,
+                                        p.muted,
+                                        p.reset,
+                                        term_safe(from),
+                                        term_safe(to),
+                                        term_safe(reason)
+                                    );
+                                };
+                                if let Some(res) = engine::compact_with_summarizer_role(
+                                    &cfg,
+                                    &canon_root,
+                                    cloud_enabled,
+                                    &shared_local_engine,
+                                    &req,
+                                    &mut on_fb,
+                                ) {
+                                    match res {
+                                        Ok((resp, used)) => {
+                                            apply_compaction(&mut history, split, &resp.text);
+                                            session = None;
+                                            println!(
+                                                "{}[compact]{} compressed earlier turns via {} (kept {} messages)",
+                                                p.accent,
+                                                p.reset,
+                                                term_safe(&used.label()),
+                                                history.len()
+                                            );
+                                        }
+                                        Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
+                                    }
+                                } else if let Some(ref provider) = runtime.provider {
+                                    match provider.chat(&req) {
+                                        Ok(resp) => {
+                                            apply_compaction(&mut history, split, &resp.text);
+                                            session = None;
+                                            println!("{}[compact]{} compressed earlier turns (kept {} messages)", p.accent, p.reset, history.len());
+                                        }
+                                        Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e.to_string())),
+                                    }
+                                }
+                            }
+                        } else {
+                            let split = safe_compact_split(&history, 4);
+                            if split > 0 {
+                                let keep = history.split_off(split);
+                                history = keep;
+                                session = None;
+                            }
+                            println!("{}[compact]{} trimmed to last {} messages (offline)", p.muted, p.reset, history.len());
                         }
-                        println!("{}[compact]{} trimmed to last {} messages (offline)", p.muted, p.reset, history.len());
                     }
                 }
                 "/btw" => {

@@ -11,6 +11,7 @@ Use the tools to read, search, edit and run things; prefer small, exact edits. A
 pub enum Event {
     ToolCall { name: String, args: String },
     ToolResult { name: String, ok: bool, content: String },
+    Fallback { from: String, to: String, reason: String },
     Usage { turn: usize, input: u64, output: u64, cached_input: Option<u64> },
     Verify { state: String, checks: Vec<verify::VerifyCheckResult> },
     Final(String),

@@ -333,6 +333,12 @@ fn event_json(e: &agent::Event) -> Value {
             ("ok", (*ok).into()),
             ("content", content.as_str().into()),
         ]),
+        agent::Event::Fallback { from, to, reason } => obj([
+            ("type", "fallback".into()),
+            ("from", from.as_str().into()),
+            ("to", to.as_str().into()),
+            ("reason", reason.as_str().into()),
+        ]),
         agent::Event::Usage { turn, input, output, cached_input } => {
             let mut v = obj([
                 ("type", "usage".into()),
@@ -354,12 +360,33 @@ fn event_json(e: &agent::Event) -> Value {
     }
 }
 
+pub(crate) fn build_tool_specs(
+    cfg: &BTreeMap<String, String>,
+    active_name: &str,
+    active_kind: &str,
+    active_model: Option<&str>,
+) -> Vec<llm::ToolSpec> {
+    let extra = cfg.get("tools.extra").map(|v| v != "false").unwrap_or(true);
+    let is_local = engine::is_local_kind(active_kind);
+    let has_delegate = engine::has_distinct_delegate_role(cfg, active_name, active_kind, active_model);
+    let mut list = agent::tool_specs(extra);
+    if is_local {
+        list.retain(|t| t.name != "local_model");
+    }
+    if !has_delegate {
+        list.retain(|t| t.name != "delegate");
+    }
+    list
+}
+
 pub(crate) fn wire_ctx_handlers(
     ctx: &mut tools::Ctx,
     cfg: &BTreeMap<String, String>,
     mem_cfg: &pmem::MemoryConfig,
     enable_local_delegate: bool,
+    enable_role_delegate: bool,
     shared_local_engine: Option<std::rc::Rc<std::cell::RefCell<Option<engine::RunningEngine>>>>,
+    on_delegate_fallback: Option<Box<dyn Fn(&str, &str, &str)>>,
 ) {
     let on = |k: &str| cfg.get(k).map(|v| v != "false").unwrap_or(true);
     ctx.secret_vars.extend(custom_env_keys(cfg));
@@ -394,9 +421,22 @@ pub(crate) fn wire_ctx_handlers(
             _ => Err(format!("unknown memory tool '{tool_name}'")),
         }));
     }
-    if enable_local_delegate {
+    if enable_local_delegate || enable_role_delegate {
         let holder = shared_local_engine.unwrap_or_else(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
-        ctx.local_model_handler = Some(engine::build_local_model_handler(cfg.clone(), ctx.root.clone(), holder));
+        if enable_local_delegate {
+            ctx.local_model_handler = Some(engine::build_local_model_handler(
+                cfg.clone(),
+                ctx.root.clone(),
+                std::rc::Rc::clone(&holder),
+            ));
+        }
+        ctx.delegate_handler = Some(engine::build_delegate_handler(
+            cfg.clone(),
+            ctx.root.clone(),
+            on("cloud.enabled"),
+            holder,
+            on_delegate_fallback,
+        ));
     }
     ctx.learning_write_approval = on("learning.write_approval");
     let learn_home = home::prdt_home();
@@ -481,7 +521,20 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
     };
 
     let mem_cfg = load_memory_config(&cfg);
-    wire_ctx_handlers(&mut ctx, &cfg, &mem_cfg, !is_local, None);
+    let has_delegate = engine::has_distinct_delegate_role(&cfg, &spec.name, &spec.kind, spec.model.as_deref());
+    let on_delegate_fallback: Option<Box<dyn Fn(&str, &str, &str)>> = if json {
+        Some(Box::new(|from, to, reason| {
+            let ev = agent::Event::Fallback {
+                from: from.to_string(),
+                to: to.to_string(),
+                reason: reason.to_string(),
+            };
+            println!("{}", pjson::dumps(&event_json(&ev)));
+        }))
+    } else {
+        None
+    };
+    wire_ctx_handlers(&mut ctx, &cfg, &mem_cfg, !is_local, has_delegate, None, on_delegate_fallback);
 
     if let Some(rest) = a.prompt.trim().strip_prefix("/memory") {
         let target = rest.trim();
@@ -525,10 +578,7 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
     save(&prompt);
     let mut messages = history;
     messages.push(prompt);
-    let mut tools_list = agent::tool_specs(on("tools.extra"));
-    if is_local {
-        tools_list.retain(|t| t.name != "local_model");
-    }
+    let tools_list = build_tool_specs(&cfg, &spec.name, &spec.kind, spec.model.as_deref());
     let eff_overrides = llm::effort::overrides_from_config(&cfg);
     let eff_profile = llm::effort::resolve_effort_profile(&spec.kind, spec.model.as_deref().unwrap_or(""), None, &eff_overrides);
     let req_effort = get("defaults.effort")
@@ -556,6 +606,9 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
             match e {
                 agent::Event::ToolCall { name, args } => {
                     eprintln!("[{}] {}", term_safe(name), args.chars().take(200).collect::<String>());
+                }
+                agent::Event::Fallback { from, to, reason } => {
+                    eprintln!("[fallback] {} -> {} ({})", term_safe(from), term_safe(to), term_safe(reason));
                 }
                 agent::Event::Verify { state, checks } => {
                     eprintln!("[verify] {} ({} checks)", term_safe(state), checks.len());
@@ -1264,6 +1317,36 @@ mod tests {
             vec!["auth", "tokens"]
         );
         assert!(same_workspace_path(Path::new(r"\\?\E:\Peridot CLI"), Path::new(r"E:\Peridot CLI")));
+    }
+
+    #[test]
+    fn fallback_event_json_and_delegate_tool_offering() {
+        let ev = agent::Event::Fallback {
+            from: "anthropic:claude-opus-5-5".into(),
+            to: "openai:gpt-6.2-astra".into(),
+            reason: "HTTP 500".into(),
+        };
+        let j = event_json(&ev);
+        assert_eq!(j.get("type").and_then(|v| v.as_str()), Some("fallback"));
+        assert_eq!(j.get("from").and_then(|v| v.as_str()), Some("anthropic:claude-opus-5-5"));
+        assert_eq!(j.get("to").and_then(|v| v.as_str()), Some("openai:gpt-6.2-astra"));
+        assert_eq!(j.get("reason").and_then(|v| v.as_str()), Some("HTTP 500"));
+
+        let mut cfg = BTreeMap::new();
+        // No roles -> local omits both local_model and delegate; cloud offers local_model only
+        let local_plain = build_tool_specs(&cfg, "llama-server", "llama-server", None);
+        assert!(!local_plain.iter().any(|t| t.name == "local_model"));
+        assert!(!local_plain.iter().any(|t| t.name == "delegate"));
+
+        let cloud_plain = build_tool_specs(&cfg, "anthropic", "anthropic", None);
+        assert!(cloud_plain.iter().any(|t| t.name == "local_model"));
+        assert!(!cloud_plain.iter().any(|t| t.name == "delegate"));
+
+        // Distinct role configured -> delegate offered even when active is local
+        cfg.insert("models.roles.planner".into(), "anthropic:claude-opus-5-5".into());
+        let local_with_role = build_tool_specs(&cfg, "llama-server", "llama-server", None);
+        assert!(!local_with_role.iter().any(|t| t.name == "local_model"));
+        assert!(local_with_role.iter().any(|t| t.name == "delegate"));
     }
 }
 
