@@ -170,9 +170,10 @@ pub fn handle_rpc(
                 Some(pjson::Value::Str(s)) => s.as_str(),
                 _ => return Some(mk_error(-32602, "Missing tool name")),
             };
+            let empty_args = BTreeMap::new();
             let args = match params.get("arguments") {
                 Some(pjson::Value::Obj(m)) => m,
-                _ => &BTreeMap::new(),
+                _ => &empty_args,
             };
 
             let get_str = |key: &str| -> Option<String> {
