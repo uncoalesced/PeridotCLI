@@ -32,7 +32,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.os == 'macos-latest' && 'x86_64-apple-darwin' || '' }}
 
       - name: Verify zero external crates.io dependencies
         shell: python
@@ -71,24 +74,68 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $errors = $null
-          $null = [System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path "scripts/install.ps1"),
-            [ref]$null,
-            [ref]$errors
-          )
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_.ToString() }
-            exit 1
+          foreach ($file in Get-ChildItem -Path "scripts" -Filter "*.ps1") {
+            Write-Host "Checking $($file.FullName)"
+            $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile(
+              $file.FullName,
+              [ref]$null,
+              [ref]$errors
+            )
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_.ToString() }
+              exit 1
+            }
           }
 
       - name: Check POSIX shell scripts
         if: runner.os != 'Windows'
         shell: bash
-        run: sh -n scripts/install.sh scripts/termux-demo.sh
+        run: |
+          set -euo pipefail
+          for f in scripts/*.sh; do
+            echo "Checking $f"
+            sh -n "$f"
+          done
 
       - name: Run offline workspace tests
         run: cargo test --workspace --locked
 
+      - name: Check macOS x86_64 target
+        if: matrix.os == 'macos-latest'
+        run: cargo check --workspace --locked --target x86_64-apple-darwin
+
       - name: Build release binaries
         run: cargo build --release --workspace --locked
+
+      - name: Smoke test release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\target\release\peridot.exe --version
+          .\target\release\peridot.exe doctor --hw
+          .\target\release\peridot.exe theme list
+          .\target\release\peridot.exe wire status
+
+      - name: Smoke test release binary (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/peridot --version
+          ./target/release/peridot doctor --hw
+          ./target/release/peridot theme list
+          ./target/release/peridot wire status
+
+  msrv:
+    name: MSRV Check (1.77.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.77.0"
+
+      - name: Check workspace against MSRV 1.77.0
+        run: cargo check --workspace --locked
