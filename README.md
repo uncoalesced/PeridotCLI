@@ -9,7 +9,7 @@
 ╚═╝     ╚══════╝╚═╝  ╚═╝╚═╝╚═════╝  ╚═════╝    ╚═╝   
 </pre>
 
-### `PERIDOT CLI v0.1.0` — Local-First Sovereign Terminal Coding Agent
+### `PERIDOT CLI v0.1.0` - Local-First Sovereign Terminal Coding Agent
 
 [![VERSION](https://img.shields.io/badge/VERSION-v0.1.0-00FF19?style=for-the-badge&labelColor=0a0a0a)](CHANGELOG.md)
 [![ZERO_DEPS](https://img.shields.io/badge/CRATES.IO-ZERO__DEPS-8C87C9?style=for-the-badge&labelColor=0a0a0a)](Cargo.toml)
@@ -319,13 +319,13 @@ cargo build --release --workspace --locked
 
 ## Documentation & Policies
 
-- [CHANGELOG.md](CHANGELOG.md) — Release history
-- [PRIVACY.md](PRIVACY.md) — Zero-telemetry guarantee (`mail@uncoalesced.com`)
-- [SECURITY.md](SECURITY.md) — Security policy & reporting (`mail@uncoalesced.com`)
-- [ACCESSIBILITY.md](ACCESSIBILITY.md) — `NO_COLOR`, reduced motion, screen-reader friendliness
-- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Community standards
+- [CHANGELOG.md](CHANGELOG.md) - Release history
+- [PRIVACY.md](PRIVACY.md) - Zero-telemetry guarantee (`mail@uncoalesced.com`)
+- [SECURITY.md](SECURITY.md) - Security policy & reporting (`mail@uncoalesced.com`)
+- [ACCESSIBILITY.md](ACCESSIBILITY.md) - `NO_COLOR`, reduced motion, screen-reader friendliness
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) - Community standards
 - [docs/MEMORY.md](docs/MEMORY.md) · [docs/SESSIONS.md](docs/SESSIONS.md) · [docs/TERMUX.md](docs/TERMUX.md)
 
 ## License
 
-MIT — Engineered by [uncoalesced](https://github.com/uncoalesced). Contact: `mail@uncoalesced.com`.
+MIT - Engineered by [uncoalesced](https://github.com/uncoalesced). Contact: `mail@uncoalesced.com`.
