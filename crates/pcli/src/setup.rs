@@ -486,10 +486,8 @@ pub fn run_onboarding(workspace_root: &Path) -> Result<(), String> {
     let _ = home::ensure_layout();
     let mut cfg = crate::load_config();
     println!();
-    println!("{}┌── PERIDOT ONBOARDING (Keyboard-Only) ─────────────────────┐{}", c.taupe, c.reset);
-    println!("{}│{} Preferences, 12-role profile, API keys, Agent Wire,       {}│{}", c.taupe, c.reset, c.taupe, c.reset);
-    println!("{}│{} per-repo skills/plugins, theme, and contextual tips.      {}│{}", c.taupe, c.reset, c.taupe, c.reset);
-    println!("{}└───────────────────────────────────────────────────────────┘{}", c.taupe, c.reset);
+    println!("  {}>_ PERIDOT CLI ONBOARDING{} · keyboard only", c.lime, c.reset);
+    println!("  {}Profile, API keys, Agent Wire, per-repo skills and plugins, theme, tips.{}", c.taupe, c.reset);
 
     // 1. Expanded 12-role profile
     let prof_choices = [
@@ -986,11 +984,10 @@ pub fn run_wizard(section: Option<&str>, workspace_root: &Path) -> Result<(), St
 
     let m = theme::mosaic_lines(0, theme::ThemeKind::Uncoalesced.active_palette());
     println!();
-    println!("{}┌── PERIDOT SOVEREIGN KERNEL SETUP ─────────────────────────┐{}", c.taupe, c.reset);
-    println!("{}│{} {}PERIDOT CLI v{}{} · Zero-Telemetry Local & Hybrid Setup   {} {}│{}", c.taupe, c.reset, c.lime, env!("CARGO_PKG_VERSION"), c.reset, m[0], c.taupe, c.reset);
-    println!("{}│{} Home: {:<48} {} {}│{}", c.taupe, c.reset, tools::show(&prdt), m[1], c.taupe, c.reset);
-    println!("{}│{} {:<54} {} {}│{}", c.taupe, c.reset, "Keys stay in env vars only — never written to disk", m[2], c.taupe, c.reset);
-    println!("{}└───────────────────────────────────────────────────────────┘{}", c.taupe, c.reset);
+    // No box: a right border cannot line up behind a home path of any length.
+    println!("  {}   {}>_ PERIDOT CLI SETUP{} v{} · Zero-Telemetry Local & Hybrid Setup", m[0], c.lime, c.reset, env!("CARGO_PKG_VERSION"));
+    println!("  {}   Home: {}", m[1], tools::show(&prdt));
+    println!("  {}   {}Keys stay in env vars only — never written to disk{}", m[2], c.taupe, c.reset);
 
     let mode_choices = [
         Choice::new("hybrid", "Hybrid (NVIDIA NIM / Cloud + Local GPU offload)", "Orchestrate via NIM/cloud and offload subtasks to VRAM"),
