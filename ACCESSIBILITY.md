@@ -12,7 +12,7 @@ Peridot CLI is built for keyboard-only terminal workflows across Windows, Linux,
 
 ### Reduced Motion and Calm Output
 
-- **Opt-out of banner animation:** Set `PERIDOT_NO_BLINK=1`, `REDUCE_MOTION=1`, or add `[ui] reduced_motion = true` (or `blink = false`) in `config.toml` to disable the 1,750 ms hexagonal gem core blink and eliminate idle wakeups (`INFINITE` / blocking `poll(-1)`).
+- **Opt-out of banner animation:** Set `PERIDOT_NO_BLINK=1`, `REDUCE_MOTION=1`, or add `[ui] reduced_motion = true` (or `blink = false`) in `config.toml` to disable the 1,000 ms cursor blink inside the banner gem and eliminate idle wakeups (`INFINITE` / blocking `poll(-1)`).
 - **Calm prompt line:** The `peridot>` input line never runs timers, spinners, or flashing dividers around your cursor while typing.
 - **Control-character sanitization:** `pmem::format::term_safe` neutralizes raw terminal escape sequences from model errors and memory text before printing.
 
@@ -25,7 +25,7 @@ Peridot CLI is built for keyboard-only terminal workflows across Windows, Linux,
 ## Known Limitations
 
 - **Live screen-reader testing is incomplete:** We have not yet run end-to-end interactive sessions under NVDA, JAWS, VoiceOver, or Orca. Until verified, we recommend setting `NO_COLOR=1` and `PERIDOT_NO_BLINK=1` (or using `peridot exec`) to minimize ANSI escape noise in speech output.
-- **No `--no-banner` flag yet:** The 7-row ASCII wordmark and crystal print once on interactive startup; a compact startup flag is not yet implemented.
+- **No `--no-banner` flag yet:** The 7-row wordmark and gem print once on interactive startup. Terminals narrower than 76 columns get a one-line banner instead; there is no flag to force it.
 - **Minimalist POSIX Termios targets:** Raw-mode line editing targets standard Linux architectures (`x86_64`, `aarch64`, `arm`, `x86`, `riscv64`), macOS, and Android Termux; less common BSD/Unix targets fall back cleanly to line-buffered stdin.
 - **Prompt horizontal scrolling:** Very long prompts that wrap past a single terminal row in the interactive editor can misalign cursor column math until horizontal viewport scrolling is added.
 
