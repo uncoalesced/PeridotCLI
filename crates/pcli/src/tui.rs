@@ -1,5 +1,5 @@
 // Engineered by uncoalesced
-//! Interactive terminal UI: faceted Peridot ASCII gem (1000ms core blink), bottom-docked or inline prompt,
+//! Interactive terminal UI: Peridot CLI gem banner (blinking cursor), bottom-docked or inline prompt,
 //! upward/inline live `/`, `/model`, `/effort`, `/permissions`, `/access` popups, Shift+Tab permission cycling,
 //! full Ctrl+ editing/clipboard, persistent themes, and multi-workspace support.
 
@@ -591,7 +591,7 @@ mod platform_console {
         }
     }
 
-    pub fn write_gem_core_char(pos: (i16, i16), blink_star: bool, p: crate::theme::Palette) {
+    pub fn write_gem_core_char(pos: (i16, i16), cursor_block: bool, p: crate::theme::Palette) {
         unsafe {
             let h = GetStdHandle(STD_OUTPUT_HANDLE);
             if h == 0 || h == -1 {
@@ -610,15 +610,15 @@ mod platform_console {
             if ReadConsoleOutputCharacterW(h, &mut existing, 1, coord, &mut read) == 0 || read != 1 {
                 return;
             }
-            if existing != ('●' as u16) && existing != ('*' as u16) {
+            if existing != ('_' as u16) && existing != ('█' as u16) {
                 return;
             }
-            let ch = if blink_star { '*' } else { '●' };
+            let ch = crate::theme::gem_cursor(cursor_block);
             if !p.reset.is_empty() {
                 let vp_row = coord.y - info.sr_window.top + 1;
                 let vp_col = coord.x - info.sr_window.left + 1;
                 if vp_row >= 1 && vp_col >= 1 {
-                    print!("\x1b7\x1b[{vp_row};{vp_col}H{}{ch}{}\x1b8", p.gem_core, p.reset);
+                    print!("\x1b7\x1b[{vp_row};{vp_col}H{}{ch}{}\x1b8", p.accent, p.reset);
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                     return;
                 }
@@ -765,10 +765,10 @@ mod platform_console {
         term_unix::terminal_size()
     }
 
-    pub fn write_gem_core_char(pos: (i16, i16), blink_star: bool, p: crate::theme::Palette) {
+    pub fn write_gem_core_char(pos: (i16, i16), cursor_block: bool, p: crate::theme::Palette) {
         if pos.0 >= 1 && pos.1 >= 1 {
-            let color = p.gem_core.to_string();
-            term_unix::write_gem_core_char((pos.1 as u16, pos.0 as u16), blink_star, &color, p.reset);
+            let color = p.accent.to_string();
+            term_unix::write_gem_core_char((pos.1 as u16, pos.0 as u16), cursor_block, &color, p.reset);
         }
     }
 
@@ -781,14 +781,30 @@ mod platform_console {
     }
 }
 
-const ASCII_LOGO: [&str; 6] = [
-    "██████╗ ███████╗██████╗ ██╗██████╗  ██████╗ ████████╗",
-    "██╔══██╗██╔════╝██╔══██╗██║██╔══██╗██╔═══██╗╚══██╔══╝",
-    "██████╔╝█████╗  ██████╔╝██║██║  ██║██║   ██║   ██║   ",
-    "██╔═══╝ ██╔══╝  ██╔══██╗██║██║  ██║██║   ██║   ██║   ",
-    "██║     ███████╗██║  ██║██║██████╔╝╚██████╔╝   ██║   ",
-    "╚═╝     ╚══════╝╚═╝  ╚═╝╚═╝╚═════╝  ╚═════╝    ╚═╝   ",
+/// `PERIDOT` + `CLI` in half-block letters, beside gem rows 1-3.
+const WORDMARK: [(&str, &str); 3] = [
+    ("█▀▀█ █▀▀▀ █▀▀█ ▀█▀ █▀▀▄ █▀▀█ ▀▀█▀▀", "█▀▀▀ █    ▀█▀"),
+    ("█▄▄█ █▀▀▀ █▄▄▀  █  █  █ █  █   █  ", "█    █     █ "),
+    ("█    █▄▄▄ █  █ ▄█▄ █▄▄▀ █▄▄█   █  ", "█▄▄▄ █▄▄▄ ▄█▄"),
 ];
+
+/// Narrower terminals get a one-line banner: a wrapped gem is unreadable.
+const BANNER_COLS: u16 = 76;
+
+fn banner_rows(p: Palette) -> [String; 7] {
+    let mut rows = theme::peridot_gem_lines(false, p);
+    for (row, (name, cli)) in rows[1..4].iter_mut().zip(WORDMARK) {
+        // Bold default foreground, not `p.text`: near-white theme text vanishes on a light terminal.
+        row.push_str(&format!("   {}{}{name}   {}{cli}{}", p.reset, p.bold, p.accent, p.reset));
+    }
+    rows[5].push_str(&format!(
+        "   {}TERMINAL CODING AGENT v{} · ENGINEERED BY UNCOALESCED{}",
+        p.secondary,
+        env!("CARGO_PKG_VERSION"),
+        p.reset
+    ));
+    rows
+}
 
 fn print_banner(
     p: Palette,
@@ -802,22 +818,18 @@ fn print_banner(
     skills_count: usize,
     roots: &[PathBuf],
     status_notice: Option<(bool, &str)>,
+    tip: Option<&str>,
+    docked: bool,
 ) -> Option<(i16, i16)> {
-    let gem = theme::peridot_gem_lines(false, p);
-    let ver = format!("SOVEREIGN KERNEL v{} · ENGINEERED BY UNCOALESCED", env!("CARGO_PKG_VERSION"));
+    let (width, _) = platform_console::terminal_size();
+    let wide = width >= BANNER_COLS;
     println!();
-    let mut win_gem_y: Option<i16> = None;
-    for row in 0..7 {
-        if cfg!(windows) && row == GEM_CORE_ROW_OFFSET as usize {
-            let _ = io::stdout().flush();
-            win_gem_y = platform_console::current_cursor_pos().map(|(_, y)| y);
+    if wide {
+        for line in banner_rows(p) {
+            println!("  {line}");
         }
-        let right = if row < 6 {
-            format!("{}{}{}{}", p.bold, p.accent, ASCII_LOGO[row], p.reset)
-        } else {
-            format!("{}{}{}", p.secondary, ver, p.reset)
-        };
-        println!("  {}  {}", gem[row], right);
+    } else {
+        println!("  {}{}>_ {}{}PERIDOT {}CLI{} v{}", p.bold, p.accent, p.reset, p.bold, p.accent, p.reset, env!("CARGO_PKG_VERSION"));
     }
 
     let primary = roots.first().map(|r| tools::show(r)).unwrap_or_default();
@@ -827,40 +839,61 @@ fn print_banner(
         String::new()
     };
     let think_tag = if thinking_on { "thinking" } else { "fast" };
-    println!(
-        "\n  {}{} · {} ({} / {}) · perm={} · access={} · {}{}",
-        p.muted, provider_name, model_display, effort, think_tag, perm.as_str(), access.as_str(), theme_name, p.reset
-    );
-    println!(
-        "  {}{}{} · {} skills · / commands · shift+tab perm · exit{}",
-        p.muted, primary, ws_suffix, skills_count, p.reset
-    );
-    let mut lines_below_row3: i16 = (7 - GEM_CORE_ROW_OFFSET) + 3;
+    let mut below = vec![
+        String::new(),
+        format!(
+            "  {}{} · {} ({} / {}) · perm={} · access={} · {}{}",
+            p.muted, provider_name, model_display, effort, think_tag, perm.as_str(), access.as_str(), theme_name, p.reset
+        ),
+        format!(
+            "  {}{}{} · {} skills · / commands · shift+tab perm · exit{}",
+            p.muted, primary, ws_suffix, skills_count, p.reset
+        ),
+    ];
     if let Some((is_err, msg)) = status_notice {
-        if is_err {
-            println!("  {}[warn]{} {}", p.error, p.reset, term_safe(msg));
-        } else {
-            println!("  {}[ready]{} {}", p.accent, p.reset, term_safe(msg));
-        }
-        lines_below_row3 += 1;
+        let (color, tag) = if is_err { (p.error, "[warn]") } else { (p.accent, "[ready]") };
+        below.push(format!("  {color}{tag}{} {}", p.reset, term_safe(msg)));
     }
-    println!();
-    lines_below_row3 += 1;
+    if let Some(tip) = tip {
+        below.push(format!("{}{tip}{}", p.muted, p.reset));
+    }
+    below.push(String::new());
+    for line in &below {
+        println!("{line}");
+    }
 
-    platform_console::current_cursor_pos().and_then(|(_, cur_y)| {
-        let y = cur_y - lines_below_row3;
-        if cfg!(windows) {
-            let exact_y = match win_gem_y {
-                Some(wy) if cur_y - wy >= lines_below_row3 => wy,
-                _ => y,
-            };
-            Some((2 + GEM_CORE_COL_OFFSET, exact_y))
-        } else if y >= 1 {
-            Some((1 + 2 + GEM_CORE_COL_OFFSET, y))
-        } else {
-            None
-        }
-    })
+    // Push the banner clear of the 4 dock rows now, so nothing scrolls it after the gem is located.
+    let reserve = if docked { 4 } else { 0 };
+    print!("{}", "\n".repeat(reserve));
+    let end = platform_console::current_cursor_pos();
+    if docked {
+        print!("\x1b[{reserve}A");
+    }
+    let rows_below: usize = below.iter().map(|l| screen_rows(l, width as usize)).sum();
+    let core_to_end = (7 - GEM_CORE_ROW_OFFSET) + (rows_below + reserve) as i16;
+    // Win32 cursor columns are 0-based, POSIX reports are 1-based.
+    let left = if cfg!(windows) { 2 } else { 3 };
+    end.filter(|_| wide)
+        .map(|(_, y)| (left + GEM_CORE_COL_OFFSET, y - core_to_end))
+        .filter(|&(_, y)| cfg!(windows) || y >= 1)
+}
+
+/// Terminal rows `text` takes at `width` columns, ignoring SGR colour codes.
+fn screen_rows(text: &str, width: usize) -> usize {
+    text.split('\n')
+        .map(|line| {
+            let mut in_sgr = false;
+            let cols = line
+                .chars()
+                .filter(|&c| {
+                    let visible = !in_sgr && c != '\x1b';
+                    in_sgr = if in_sgr { c != 'm' } else { c == '\x1b' };
+                    visible
+                })
+                .count();
+            cols.div_ceil(width.max(1)).max(1)
+        })
+        .sum()
 }
 
 fn print_tui_help(p: Palette) {
@@ -2919,6 +2952,9 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
         None
     };
 
+    let mut tip_engine = crate::tips::TipEngine::default();
+    let startup_tip = tip_engine.maybe_tip(&cfg, "startup");
+    let docked = bottom_dock && setup::is_stdin_tty() && !p.reset.is_empty();
     let mut gem_pos = print_banner(
         p,
         &theme_name,
@@ -2931,13 +2967,15 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
         discovered_skills.len(),
         &attached_roots,
         ready_notice.as_ref().map(|(e, s)| (*e, s.as_str())),
+        startup_tip.as_deref(),
+        docked,
     );
-    if no_blink {
-        gem_pos = None;
+    if no_blink || opts.resume.is_some() {
+        gem_pos = None; // the resume notice scrolls the banner
     }
 
     let (term_w, term_h) = platform_console::terminal_size();
-    let mut scroll_guard = ScrollRegionGuard::enter(bottom_dock && setup::is_stdin_tty() && !p.reset.is_empty(), term_w, term_h, p);
+    let mut scroll_guard = ScrollRegionGuard::enter(docked, term_w, term_h, p);
 
     let shared_local_engine: Rc<RefCell<Option<engine::RunningEngine>>> = Rc::new(RefCell::new(None));
     let mut mcp_secret_vars: Vec<String> = tools::SECRET_VARS.iter().map(|s| s.to_string()).collect();
@@ -2946,6 +2984,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
         Ok(mgr) => mgr,
         Err(e) => {
             println!("{}[warn]{} mcp init failed: {}", p.error, p.reset, term_safe(&e));
+            gem_pos = None;
             None
         }
     };
@@ -2973,10 +3012,6 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
 
     let mut blink_star = false;
     let mut paste_store = PasteStore::new();
-    let mut tip_engine = crate::tips::TipEngine::default();
-    if let Some(msg) = tip_engine.maybe_tip(&cfg, "startup") {
-        println!("{}{msg}{}", p.muted, p.reset);
-    }
     loop {
         let (_, cur_h) = platform_console::terminal_size();
         scroll_guard.sync(bottom_dock && setup::is_stdin_tty() && !p.reset.is_empty(), cur_h);
@@ -3994,6 +4029,25 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn banner_fits_its_width_gate_and_letters_line_up() {
+        let rows = banner_rows(Palette::plain());
+        let widths: Vec<usize> = rows.iter().map(|r| r.chars().count()).collect();
+        assert_eq!(widths[1], widths[2]);
+        assert_eq!(widths[2], widths[3]);
+        // 2 columns of left margin, and the last column stays free so nothing auto-wraps.
+        assert!(widths.iter().all(|w| w + 2 < BANNER_COLS as usize), "{widths:?}");
+    }
+
+    #[test]
+    fn screen_rows_counts_wraps_and_newlines_but_not_colour() {
+        assert_eq!(screen_rows("", 10), 1);
+        assert_eq!(screen_rows("0123456789", 10), 1);
+        assert_eq!(screen_rows("0123456789a", 10), 2);
+        assert_eq!(screen_rows("a\n0123456789a", 10), 3);
+        assert_eq!(screen_rows("\x1b[38;2;1;2;3m0123456789\x1b[0m", 10), 1);
+    }
 
     #[test]
     fn model_shortcut_switches_provider_and_model_prefixes() {
