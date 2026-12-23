@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **New CLI identity:** Peridot CLI has its own logo (`assets/logos/`): the Peridot gem as a frame around a terminal screen with a lime `>_` prompt, plus a `PERIDOT CLI` wordmark. The app keeps the solid gem with the gold core.
+- **New startup banner:** the ANSI-shadow wordmark and slash-drawn gem are replaced by half-block art that uses no ambiguous-width glyphs, so it lines up in every monospace font. Terminals under 76 columns get a one-line banner instead of a wrapped one.
+- **Fixed:** the banner blink never ran when a startup tip or a wrapped status line was shown, because the gem's row was computed before they scrolled the screen.
+- **Changed:** the `peridot setup` and `peridot onboarding` headers are plain lines headed `>_ PERIDOT CLI`; the setup box had rows of different widths.
+
 ## v0.1.0 (2026-12-19)
 
 - **Zero-dependency Rust workspace:** 7 offline crates (`pjson`, `llm`, `tools`, `agent`, `pmem`, `pmem-mcp`, `pcli`) with zero `crates.io` dependencies, MSRV `1.77+`, and hardcoded zero telemetry.
