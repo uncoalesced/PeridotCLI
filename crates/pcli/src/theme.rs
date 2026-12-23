@@ -1,6 +1,6 @@
 // Engineered by uncoalesced
 //! Themes (6 built-ins incl. Sandy Shores light mode + custom 5-hex themes),
-//! 7x15 faceted hexagonal Peridot ASCII gem, and uncoalesced mosaic mark.
+//! 7x12 Peridot CLI gem (terminal screen inside the faceted hexagon), and uncoalesced mosaic mark.
 
 use crate::home;
 use std::fmt;
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 pub const RESET: &str = "\x1b[0m";
 pub const BOLD: &str = "\x1b[1m";
 
-pub const GEM_CORE_COL_OFFSET: i16 = 7;
+pub const GEM_CORE_COL_OFFSET: i16 = 6;
 pub const GEM_CORE_ROW_OFFSET: i16 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -48,7 +48,6 @@ pub struct Palette {
     pub facet_light: AnsiColor,
     pub facet_mid: AnsiColor,
     pub facet_dark: AnsiColor,
-    pub gem_core: AnsiColor,
     pub mosaic_ring: [AnsiColor; 4],
     pub reset: &'static str,
     pub bold: &'static str,
@@ -67,7 +66,6 @@ impl Palette {
             facet_light: e,
             facet_mid: e,
             facet_dark: e,
-            gem_core: e,
             mosaic_ring: [e, e, e, e],
             reset: "",
             bold: "",
@@ -138,7 +136,6 @@ impl CustomTheme {
             facet_light: AnsiColor::Rgb(fl.0, fl.1, fl.2),
             facet_mid: AnsiColor::Rgb(acc.0, acc.1, acc.2),
             facet_dark: AnsiColor::Rgb(fd.0, fd.1, fd.2),
-            gem_core: AnsiColor::Rgb(sec.0, sec.1, sec.2),
             mosaic_ring: [
                 AnsiColor::Rgb(acc.0, acc.1, acc.2),
                 AnsiColor::Rgb(sec.0, sec.1, sec.2),
@@ -406,10 +403,9 @@ impl ThemeKind {
                 text: S("\x1b[38;2;239;249;240m"),
                 muted: S("\x1b[38;2;161;130;118m"),
                 error: S("\x1b[38;2;239;45;86m"),
-                facet_light: S("\x1b[38;2;159;180;136m"),
+                facet_light: S("\x1b[38;2;164;182;143m"),
                 facet_mid: S("\x1b[38;2;116;142;84m"),
-                facet_dark: S("\x1b[38;2;85;106;64m"),
-                gem_core: S("\x1b[38;2;255;209;102m"),
+                facet_dark: S("\x1b[38;2;93;110;72m"),
                 mosaic_ring: [
                     S("\x1b[38;2;0;255;25m"),
                     S("\x1b[38;2;140;135;201m"),
@@ -426,10 +422,9 @@ impl ThemeKind {
                 text: S("\x1b[38;2;253;255;252m"),
                 muted: S("\x1b[38;2;178;143;75m"),
                 error: S("\x1b[38;2;239;45;86m"),
-                facet_light: S("\x1b[38;2;159;180;136m"),
+                facet_light: S("\x1b[38;2;164;182;143m"),
                 facet_mid: S("\x1b[38;2;116;142;84m"),
-                facet_dark: S("\x1b[38;2;85;106;64m"),
-                gem_core: S("\x1b[38;2;255;209;102m"),
+                facet_dark: S("\x1b[38;2;93;110;72m"),
                 mosaic_ring: [
                     S("\x1b[38;2;116;142;84m"),
                     S("\x1b[38;2;241;145;67m"),
@@ -449,7 +444,6 @@ impl ThemeKind {
                 facet_light: S("\x1b[38;2;125;211;252m"),
                 facet_mid: S("\x1b[38;2;56;189;248m"),
                 facet_dark: S("\x1b[38;2;30;64;175m"),
-                gem_core: S("\x1b[38;2;255;209;102m"),
                 mosaic_ring: [
                     S("\x1b[38;2;56;189;248m"),
                     S("\x1b[38;2;167;139;250m"),
@@ -469,7 +463,6 @@ impl ThemeKind {
                 facet_light: S("\x1b[38;2;255;224;138m"),
                 facet_mid: S("\x1b[38;2;255;176;0m"),
                 facet_dark: S("\x1b[38;2;153;92;0m"),
-                gem_core: S("\x1b[38;2;255;209;102m"),
                 mosaic_ring: [
                     S("\x1b[38;2;255;176;0m"),
                     S("\x1b[38;2;255;209;102m"),
@@ -489,7 +482,6 @@ impl ThemeKind {
                 facet_light: S("\x1b[38;2;110;231;183m"),
                 facet_mid: S("\x1b[38;2;16;185;129m"),
                 facet_dark: S("\x1b[38;2;6;95;70m"),
-                gem_core: S("\x1b[38;2;255;209;102m"),
                 mosaic_ring: [
                     S("\x1b[38;2;16;185;129m"),
                     S("\x1b[38;2;45;212;191m"),
@@ -510,7 +502,6 @@ impl ThemeKind {
                 facet_light: S("\x1b[38;2;140;162;108m"), // soft sage
                 facet_mid: S("\x1b[38;2;85;106;64m"),   // deep moss
                 facet_dark: S("\x1b[38;2;56;70;42m"),   // dark pine
-                gem_core: S("\x1b[38;2;217;130;43m"),   // sunlit sand gold
                 mosaic_ring: [
                     S("\x1b[38;2;85;106;64m"),
                     S("\x1b[38;2;194;103;40m"),
@@ -542,24 +533,30 @@ impl ThemeKind {
     }
 }
 
-/// Wide, balanced 15-col x 7-row faceted hexagonal Peridot crystal matching the brand PNG.
-/// Row 3 col 7 (`GEM_CORE_COL_OFFSET`) holds the blinking yellow core (`●` <-> `*`).
-pub fn peridot_gem_lines(blink_star: bool, p: Palette) -> [String; 7] {
-    let core = if blink_star { '*' } else { '●' };
-    let fl = p.facet_light;
-    let fm = p.facet_mid;
-    let fd = p.facet_dark;
-    let gc = p.gem_core;
-    let rst = p.reset;
+/// The Peridot CLI mark (`assets/logos/Peridot_CLI_LogoX2.svg`) in 12 cols x 7 rows: the gem's
+/// facets as a ring around a terminal screen holding a `>_` prompt. Half blocks give square
+/// pixels, so only block elements and ASCII are used (no ambiguous-width glyphs).
+/// Row 3 col 6 (`GEM_CORE_*_OFFSET`) is the blinking cursor (`_` <-> `█`).
+pub fn peridot_gem_lines(cursor_block: bool, p: Palette) -> [String; 7] {
+    let cursor = gem_cursor(cursor_block);
+    let (l, m, d, a, r) = (p.facet_light, p.facet_mid, p.facet_dark, p.accent, p.reset);
     [
-        format!("     {fl}╱█{fd}│█╲{rst}     "),
-        format!("   {fl}╱███{fd}│███╲{rst}   "),
-        format!(" {fl}╱█████{fd}│█████╲{rst} "),
-        format!(" {fm}│████ {gc}{core}{fm} ████│{rst} "),
-        format!(" {fd}╲█████{fl}│█████╱{rst} "),
-        format!("   {fd}╲███{fl}│███╱{rst}   "),
-        format!("     {fd}╲█{fl}│█╱{rst}     "),
+        format!("   {l}▄▄█{d}█▄▄{r}   "),
+        format!("{l}▄▄██▀▀{d}▀▀██▄▄{r}"),
+        format!("{m}██{r}        {m}██{r}"),
+        format!("{m}██{r}   {a}>{cursor}{r}   {m}██{r}"),
+        format!("{m}██{r}        {m}██{r}"),
+        format!("{d}▀▀██▄▄{l}▄▄██▀▀{r}"),
+        format!("   {d}▀▀█{l}█▀▀{r}   "),
     ]
+}
+
+pub fn gem_cursor(block: bool) -> char {
+    if block {
+        '█'
+    } else {
+        '_'
+    }
 }
 
 /// 3x3 uncoalesced mosaic mark (centre cell always empty), used in setup header.
@@ -646,18 +643,23 @@ mod tests {
     }
 
     #[test]
-    fn peridot_gem_is_15_cols_wide_and_blinks_center() {
+    fn peridot_gem_is_12_cols_wide_symmetric_and_blinks_cursor() {
         let p = ThemeKind::Peridot.palette();
         let g0 = peridot_gem_lines(false, p);
         let g1 = peridot_gem_lines(true, p);
         for (i, row) in g0.iter().enumerate() {
             let plain = strip_ansi(row);
-            assert_eq!(plain.chars().count(), 15, "row {i} width mismatch: {:?}", plain);
+            assert_eq!(plain.chars().count(), 12, "row {i} width mismatch: {plain:?}");
+            // East-Asian-ambiguous glyphs (●, ╱, │) are what broke the old gem's alignment.
+            assert!(plain.chars().all(|c| " >_█▀▄".contains(c)), "row {i}: {plain:?}");
+            if i as i16 != GEM_CORE_ROW_OFFSET {
+                assert_eq!(plain, plain.chars().rev().collect::<String>(), "row {i} is lopsided");
+            }
         }
         let r3_a = strip_ansi(&g0[GEM_CORE_ROW_OFFSET as usize]);
         let r3_b = strip_ansi(&g1[GEM_CORE_ROW_OFFSET as usize]);
-        assert_eq!(r3_a.chars().nth(GEM_CORE_COL_OFFSET as usize), Some('●'));
-        assert_eq!(r3_b.chars().nth(GEM_CORE_COL_OFFSET as usize), Some('*'));
+        assert_eq!(r3_a.chars().nth(GEM_CORE_COL_OFFSET as usize), Some('_'));
+        assert_eq!(r3_b.chars().nth(GEM_CORE_COL_OFFSET as usize), Some('█'));
     }
 
     #[test]
