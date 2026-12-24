@@ -8,6 +8,10 @@
 - Behind an HTTP proxy, Agent Wire still refuses names that local DNS resolves to a private address, and still works when local DNS cannot resolve the name. The proxy does its own lookup, which Peridot cannot check.
 - VPNs and ad blockers that answer DNS with reserved addresses (such as `198.18.0.0/15` or `0.0.0.0`) now make Agent Wire refuse those names. `allow_private = true` under `[wire]` turns the whole private-address guard off.
 - Redirect chains stop after 8 hops.
+- **New CLI identity:** Peridot CLI has its own logo (`assets/logos/`): the Peridot gem as a frame around a terminal screen with a lime `>_` prompt, plus a `PERIDOT CLI` wordmark. The app keeps the solid gem with the gold core.
+- **New startup banner:** the ANSI-shadow wordmark and slash-drawn gem are replaced by half-block art that uses no ambiguous-width glyphs, so it lines up in every monospace font. Terminals under 76 columns get a one-line banner instead of a wrapped one.
+- **Fixed:** the banner blink never ran when a startup tip or a wrapped status line was shown, because the gem's row was computed before they scrolled the screen.
+- **Changed:** the `peridot setup` and `peridot onboarding` headers are plain lines headed `>_ PERIDOT CLI`; the setup box had rows of different widths.
 
 ## v0.1.0 (2026-12-19)
 

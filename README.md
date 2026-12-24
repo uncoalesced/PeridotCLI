@@ -1,13 +1,6 @@
 <div align="center">
 
-<pre>
-██████╗ ███████╗██████╗ ██╗██████╗  ██████╗ ████████╗
-██╔══██╗██╔════╝██╔══██╗██║██╔══██╗██╔═══██╗╚══██╔══╝
-██████╔╝█████╗  ██████╔╝██║██║  ██║██║   ██║   ██║   
-██╔═══╝ ██╔══╝  ██╔══██╗██║██║  ██║██║   ██║   ██║   
-██║     ███████╗██║  ██║██║██████╔╝╚██████╔╝   ██║   
-╚═╝     ╚══════╝╚═╝  ╚═╝╚═╝╚═════╝  ╚═════╝    ╚═╝   
-</pre>
+<img src="assets/logos/Peridot_CLI_LogoX1.png" alt="Peridot CLI" width="640">
 
 ### `PERIDOT CLI v0.1.0` - Local-First Sovereign Terminal Coding Agent
 
@@ -98,7 +91,7 @@ Most terminal coding agents drag in Node.js, Python virtual environments, or hun
 
 ```text
 +------------------------------------------------------------------------------+
-|  PERIDOT v0.1.0  ·  local/llama-server  ·  [auto]  ·  sandy-shores / peridot |
+|  PERIDOT CLI v0.1.0 · local/llama-server · [auto] · sandy-shores / peridot   |
 +------------------------------------------------------------------------------+
 |  > Analyze [Pasted text #1] and fix the bug shown in [Image #1]              |
 |  Tip: Press Up to inspect/edit [Pasted text #1], or Alt+V / Option+V image.  |

@@ -602,8 +602,8 @@ mod imp {
         Some((r.parse().ok()?, c.parse().ok()?))
     }
 
-    pub fn write_gem_core_char(pos: (u16, u16), blink_star: bool, color: &str, reset: &str) {
-        let ch = if blink_star { '*' } else { '●' };
+    pub fn write_gem_core_char(pos: (u16, u16), cursor_block: bool, color: &str, reset: &str) {
+        let ch = crate::theme::gem_cursor(cursor_block);
         print!("\x1b7\x1b[{};{}H{color}{ch}{reset}\x1b8", pos.0, pos.1);
         let _ = io::stdout().flush();
     }
