@@ -400,7 +400,7 @@ pub fn export_history_html(history: &[Message]) -> String {
         match m {
             Message::User(t) => {
                 body.push_str("<section class=\"msg user\"><h2>User</h2><pre>");
-                body.push_str(&html_escape(t));
+                body.push_str(&html_escape(agent::prompts::strip_guidance(t)));
                 body.push_str("</pre></section>\n");
             }
             Message::UserMultimodal { text, images } => {
@@ -416,7 +416,7 @@ pub fn export_history_html(history: &[Message]) -> String {
                 }
                 if !text.is_empty() {
                     body.push_str("<pre>");
-                    body.push_str(&html_escape(text));
+                    body.push_str(&html_escape(agent::prompts::strip_guidance(text)));
                     body.push_str("</pre>");
                 }
                 body.push_str("</section>\n");
