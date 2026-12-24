@@ -10,7 +10,6 @@ use pjson::{obj, Value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -23,6 +22,7 @@ pub mod mcp;
 pub mod media;
 pub mod rea;
 pub mod sha256;
+pub mod watchdog;
 pub mod win_job;
 pub mod wire;
 
@@ -791,7 +791,7 @@ pub fn specs() -> Vec<(&'static str, &'static str, Value)> {
         ("edit", "Replace one exact, unique occurrence of old_text with new_text in a file.",
             schema(&[("path", "string", "File path"), ("old_text", "string", "Exact text to replace; must occur once"), ("new_text", "string", "Replacement")], &["path", "old_text", "new_text"])),
         ("bash", "Run a shell command (sh on Linux/macOS/Termux, cmd.exe on Windows) in the workspace.",
-            schema(&[("command", "string", "Command line"), ("timeout_s", "integer", "Timeout in seconds (default 120)")], &["command"])),
+            schema(&[("command", "string", "Command line"), ("timeout_s", "integer", "Timeout in seconds (default 120)"), ("idle_timeout_s", "integer", "Kill after this many seconds with no output (default 300, 0 = off)")], &["command"])),
         ("grep", "Find lines containing a literal string in a file or folder (recursive).",
             schema(&[("pattern", "string", "Literal text to find"), ("path", "string", "File or folder (default: workspace)")], &["pattern"])),
         ("ls", "List one folder: names (folders end in /) and file sizes.",
@@ -1129,7 +1129,9 @@ pub fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
         "bash" => {
             let cmd = arg(args, "command")?;
             ctx.check_cmd("bash", &ctx.root, &format!("run: {cmd}"), Some(cmd))?;
-            bash(ctx, cmd, int_arg(args, "timeout_s", 120).clamp(1, 3600) as u64)
+            let total = int_arg(args, "timeout_s", 120).clamp(1, 3600) as u64;
+            let idle = int_arg(args, "idle_timeout_s", 300).clamp(0, 3600) as u64;
+            bash(ctx, cmd, total, idle)
         }
         "grep" => {
             let pat = arg(args, "pattern")?;
@@ -1287,6 +1289,8 @@ fn grep(root: &Path, p: &Path, pat: &str, skip_secrets: bool, hits: &mut Vec<Str
 pub struct BashOutput {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    /// Set with `timed_out` when the kill was for silence, not total time.
+    pub idle: bool,
     pub output: String,
     pub full_output_path: Option<PathBuf>,
     pub duration_ms: u64,
@@ -1315,6 +1319,11 @@ pub fn kill_process_tree(child: &mut std::process::Child) {
 
 /// Execute a shell command in `ctx.root` with secret scrubbing and timeout tree-kill.
 pub fn bash_exec(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<BashOutput, String> {
+    bash_exec_idle(ctx, cmd, timeout_s, 0)
+}
+
+/// `bash_exec` that also kills a command after `idle_s` seconds without output (0 = off).
+pub fn bash_exec_idle(ctx: &Ctx, cmd: &str, timeout_s: u64, idle_s: u64) -> Result<BashOutput, String> {
     #[cfg(windows)]
     let mut c = {
         use std::os::windows::process::CommandExt;
@@ -1342,61 +1351,23 @@ pub fn bash_exec(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<BashOutput, Str
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn failed: {e}"))?;
-    const MAX_PIPE_BYTES: usize = 2 * 1024 * 1024;
-    let drain = |r: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let mut clipped = false;
-            if let Some(mut r) = r {
-                let mut chunk = [0u8; 8192];
-                loop {
-                    match r.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let avail = MAX_PIPE_BYTES.saturating_sub(buf.len());
-                            if avail > 0 {
-                                let take = n.min(avail);
-                                buf.extend_from_slice(&chunk[..take]);
-                                if take < n {
-                                    clipped = true;
-                                }
-                            } else {
-                                clipped = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if clipped {
-                buf.extend_from_slice(b"\n...[output exceeded 2 MB pipe cap]");
-            }
-            buf
-        })
-    };
-    let out_t = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
-    let err_t = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
-    let wait_start = Instant::now();
-    let status = loop {
-        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
-            break Some(s);
-        }
-        if wait_start.elapsed() > Duration::from_secs(timeout_s) {
-            // Kill the whole tree: grandchildren would otherwise hold the pipes open past the timeout.
-            kill_process_tree(&mut child);
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let idle = (idle_s > 0).then(|| Duration::from_secs(idle_s));
+    let run = watchdog::wait(&mut child, Duration::from_secs(timeout_s), idle)?;
     let duration_ms = start.elapsed().as_millis() as u64;
-    let mut output = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned();
-    let err = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).into_owned();
+    let mut output = String::from_utf8_lossy(&run.stdout).into_owned();
+    let err = String::from_utf8_lossy(&run.stderr).into_owned();
     if !err.is_empty() {
         output.push_str(if output.is_empty() { "" } else { "\n" });
         output.push_str(&err);
     }
-    let (exit_code, timed_out) = match status {
-        Some(s) => (s.code(), false),
-        None => (None, true),
+    if run.held {
+        output.push_str(if output.is_empty() { "" } else { "\n" });
+        output.push_str("[a background process still holds the output; later output is not shown]");
+    }
+    let (exit_code, timed_out, idle) = match run.stop {
+        watchdog::Stop::Exited(s) => (s.code(), false, false),
+        watchdog::Stop::TimedOut => (None, true, false),
+        watchdog::Stop::Idle => (None, true, true),
     };
     let full_output_path = if output.chars().count() > MAX_OUT {
         let _ = fs::create_dir_all(&ctx.scratch);
@@ -1418,16 +1389,19 @@ pub fn bash_exec(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<BashOutput, Str
     Ok(BashOutput {
         exit_code,
         timed_out,
+        idle,
         output,
         full_output_path,
         duration_ms,
     })
 }
 
-fn bash(ctx: &Ctx, cmd: &str, timeout_s: u64) -> Result<String, String> {
-    let res = bash_exec(ctx, cmd, timeout_s)?;
+fn bash(ctx: &Ctx, cmd: &str, timeout_s: u64, idle_s: u64) -> Result<String, String> {
+    let res = bash_exec_idle(ctx, cmd, timeout_s, idle_s)?;
     *ctx.last_bash_exit_code.borrow_mut() = res.exit_code;
-    let head = if res.timed_out {
+    let head = if res.idle {
+        format!("killed: no output for {idle_s}s (set idle_timeout_s to 0 if the command is meant to be silent)")
+    } else if res.timed_out {
         format!("timed out after {timeout_s}s")
     } else {
         format!(
@@ -1815,6 +1789,39 @@ mod tests {
     }
 
     #[test]
+    fn bash_exec_returns_when_a_background_child_holds_the_pipe() {
+        let c = ctx("bash-held-pipe", Mode::Yolo);
+        #[cfg(windows)]
+        let cmd = "echo before& start /b ping -n 8 127.0.0.1 >NUL";
+        #[cfg(not(windows))]
+        let cmd = "echo before; sleep 7 &";
+        let started = Instant::now();
+        let r = bash_exec(&c, cmd, 60).unwrap();
+        assert_eq!(r.exit_code, Some(0));
+        assert!(!r.timed_out);
+        assert!(r.output.contains("before"), "{:?}", r.output);
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn bash_idle_timeout_kills_silence_but_not_steady_output() {
+        let c = ctx("bash-idle", Mode::Yolo);
+        #[cfg(windows)]
+        let (silent, chatty) = ("ping -n 8 127.0.0.1 >NUL", "ping -n 5 127.0.0.1");
+        #[cfg(not(windows))]
+        let (silent, chatty) = ("sleep 7", "for i in 1 2 3 4 5; do echo $i; sleep 1; done");
+        let dead = bash_exec_idle(&c, silent, 30, 1).unwrap();
+        assert!(dead.timed_out && dead.idle, "{dead:?}");
+        assert!(dead.duration_ms < 5000, "duration_ms={}", dead.duration_ms);
+        let live = bash_exec_idle(&c, chatty, 30, 3).unwrap();
+        assert_eq!(live.exit_code, Some(0), "{live:?}");
+        assert!(!live.idle);
+        let args = format!(r#"{{"command":"{silent}","idle_timeout_s":1}}"#);
+        let told = run(&c, "bash", &a(&args)).unwrap();
+        assert!(told.contains("no output for 1s"), "{told}");
+    }
+
+    #[test]
     fn bash_exec_captures_exit_code_timing_and_unique_temp_files() {
         let c = ctx("bash-exec", Mode::Yolo);
         let ok = bash_exec(&c, "echo structured", 10).unwrap();
@@ -1874,7 +1881,7 @@ mod tests {
         assert_ne!(t1.join().unwrap(), t2.join().unwrap());
 
         // bash() preserves truncation formatting.
-        let formatted = bash(&c, print_big, 10).unwrap();
+        let formatted = bash(&c, print_big, 10, 0).unwrap();
         assert!(formatted.starts_with("exit code 0 (output truncated, full output: "));
     }
 
