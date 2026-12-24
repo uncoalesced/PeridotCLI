@@ -1065,7 +1065,7 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
         interactive_verify_approve: false,
         trace: trace_rec,
         trace_meta,
-        prune_batch: agent::prune_batch(is_local, &spec.kind, cache),
+        prune_batch: agent::prune_batch(is_local, &spec.kind, spec.model.as_deref().unwrap_or(""), cache),
     };
     let result = agent::run_with_options(provider.as_ref(), &ctx, req, a.max_turns, &run_opts, &mut on_event, &mut save);
     if let Some(e) = &save_err {
@@ -1354,7 +1354,7 @@ fn memory_cmd_with_cfg(argv: &[String], cfg: &BTreeMap<String, String>, cwd: &Pa
             let mem_dir = pmem::root::memory_dir(&proj);
             let sessions_dir = data.join("sessions");
             let idx_out = pmem::index(&proj, &mem_cfg, true, false)?;
-            let (mined, _) = pmem::build::mine_sessions(&proj, &mem_dir, &sessions_dir)?;
+            let (mined, _) = pmem::build::mine_sessions(&proj, &mem_dir, &sessions_dir, agent::prompts::strip_guidance)?;
             let agents_changed = pmem::build::upsert_agents_md(&proj)?;
             format!("{idx_out}\nmined_session_entries={mined} | agents_md_updated={agents_changed}")
         }
