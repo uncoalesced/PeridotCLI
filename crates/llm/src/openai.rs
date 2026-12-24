@@ -265,6 +265,7 @@ mod tests {
             max_tokens: 256,
             effort: None,
             thinking: true,
+            cache: false,
         }
     }
 
@@ -395,7 +396,7 @@ mod tests {
         let (url, h) = mock::serve_once(200, with_usage);
         let r = OpenAi::local("llama-server", &url, "qwen").chat(&req()).unwrap();
         h.join().unwrap();
-        assert_eq!(r.usage, Some(crate::Usage { input: 200, output: 30, cached_input: Some(50) }));
+        assert_eq!(r.usage, Some(crate::Usage { input: 200, output: 30, cached_input: Some(50), cache_write: None }));
 
         let without_usage = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
         let (url, h) = mock::serve_once(200, without_usage);
