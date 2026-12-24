@@ -4,6 +4,9 @@
 
 - **Security (Agent Wire):** the private-address guard now runs on every redirect. Before, `curl` followed redirects on its own, so a web page could send `wire_read`, `wire_feed`, `wire_search` or `wire_cite` to loopback, a local network or a cloud metadata address. Affects v0.1.0 with `[wire] enabled = true`.
 - **Security (Agent Wire):** three URL forms no longer slip past the same guard: a private address with a query or fragment but no path (`http://127.0.0.1?x`), curl's `{}` and `[]` patterns in the host, and percent-encoded Unicode digits or dots that curl turns into a private address.
+- **Security (Agent Wire):** the guard now also checks what a hostname resolves to, on the first URL and on every redirect. Before, a public name whose DNS record pointed at loopback, a local network or a cloud metadata address was let through. If any address is private the request is refused, and `curl` may connect only to the addresses that were checked. Affects v0.1.0 with `[wire] enabled = true`.
+- Behind an HTTP proxy, Agent Wire still refuses names that local DNS resolves to a private address, and still works when local DNS cannot resolve the name. The proxy does its own lookup, which Peridot cannot check.
+- VPNs and ad blockers that answer DNS with reserved addresses (such as `198.18.0.0/15` or `0.0.0.0`) now make Agent Wire refuse those names. `allow_private = true` under `[wire]` turns the whole private-address guard off.
 - Redirect chains stop after 8 hops.
 
 ## v0.1.0 (2026-12-19)
