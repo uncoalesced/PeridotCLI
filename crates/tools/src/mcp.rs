@@ -553,7 +553,7 @@ impl McpClient {
             ("capabilities", obj([])),
             (
                 "clientInfo",
-                obj([("name", "peridot-cli".into()), ("version", "0.1.0".into())]),
+                obj([("name", "peridot-cli".into()), ("version", env!("CARGO_PKG_VERSION").into())]),
             ),
         ]);
         let _init_res = self.rpc_call("initialize", init_params)?;
