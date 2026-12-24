@@ -35,6 +35,7 @@ fn fake_internet() -> (u16, Arc<Mutex<Vec<String>>>) {
                 Some("/loopback") => Some("http://127.0.0.1:8080/"),
                 Some("/no-slash") => Some("http://127.0.0.1?x"),
                 Some("/glob") => Some("http://{127.0.0.1}/"),
+                Some("/fullwidth") => Some("http://%EF%BC%91%EF%BC%92%EF%BC%97.0.0.1/"),
                 Some("/second-hop") => Some("/loopback"),
                 Some("/profile") => Some("http://public.test/settings/keys"),
                 Some("/scheme") => Some("ftp://public.test/file"),
@@ -85,6 +86,7 @@ fn wire_read_checks_every_redirect_hop() {
         "http://public.test/loopback",
         "http://public.test/no-slash",
         "http://public.test/glob",
+        "http://public.test/fullwidth",
         "http://public.test/second-hop",
         "http://public.test/profile",
         "http://public.test/scheme",
@@ -92,6 +94,8 @@ fn wire_read_checks_every_redirect_hop() {
         "http://127.0.0.1#x",
         "http://{127.0.0.1}/",
         "http://12[7-7].0.0.1/",
+        "http://%EF%BC%91%EF%BC%92%EF%BC%97.0.0.1/",
+        "http://127%E3%80%820.0.1/",
     ] {
         seen.lock().unwrap().clear();
         let (ok, text) = wire_read(&home, port, url);
