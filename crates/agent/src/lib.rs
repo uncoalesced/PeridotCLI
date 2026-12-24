@@ -233,24 +233,20 @@ pub struct PruneStats {
     pub bytes_saved: usize,
 }
 
-/// Keep only recent tool outputs full-length in active model context while
-/// leaving caller/session transcripts untouched, returning pruning stats.
-pub fn prune_request_for_model_with_stats(req: &ChatRequest) -> (ChatRequest, PruneStats) {
-    prune_request_batched(req, 1)
-}
-
 /// How many results to prune in one step. Pruning rewrites an earlier message, which loses the
 /// prompt cache from that point, so it happens in steps. Anthropic reads cached history at a
-/// tenth of the price and ties thinking to it, so there it does not happen at all.
-pub fn prune_batch(is_local: bool, provider_kind: &str, cache: bool) -> usize {
+/// tenth of the price and ties thinking to it, so there it does not happen at all, except on
+/// older Claude models: their context window is too small to keep everything.
+pub fn prune_batch(is_local: bool, provider_kind: &str, model: &str, cache: bool) -> usize {
     match (is_local, provider_kind) {
         (true, _) => 1,
-        (false, "anthropic") if cache => usize::MAX,
+        (false, "anthropic") if cache && !llm::anthropic::takes_budget(model) => usize::MAX,
         _ => 8,
     }
 }
 
-/// Prune old tool outputs `batch` results at a time (0 counts as 1).
+/// Shorten old tool outputs in a copy of `req`, `batch` results at a time (0 counts as 1).
+/// The caller's messages and the session transcript stay whole.
 pub fn prune_request_batched(req: &ChatRequest, batch: usize) -> (ChatRequest, PruneStats) {
     let total_results: usize = req
         .messages
@@ -301,12 +297,6 @@ pub fn prune_request_batched(req: &ChatRequest, batch: usize) -> (ChatRequest, P
         bytes_saved,
     };
     (out, stats)
-}
-
-/// Keep only recent tool outputs full-length in active model context while
-/// leaving caller/session transcripts untouched.
-pub fn prune_request_for_model(req: &ChatRequest) -> ChatRequest {
-    prune_request_for_model_with_stats(req).0
 }
 
 #[derive(Debug, Clone, Default)]
@@ -768,7 +758,7 @@ mod tests {
             Message::ToolResults(rs) => rs[0].content.len(),
             _ => unreachable!(),
         };
-        let (pruned, stats) = prune_request_for_model_with_stats(&r);
+        let (pruned, stats) = prune_request_batched(&r, 1);
         assert_eq!(
             stats,
             PruneStats {
@@ -824,8 +814,10 @@ mod tests {
         }
         assert_eq!(pruned(20, 8).1.pruned, 16);
         assert_eq!(pruned(200, usize::MAX).1.pruned, 0);
-        assert_eq!((prune_batch(true, "anthropic", true), prune_batch(false, "anthropic", true)), (1, usize::MAX));
-        assert_eq!((prune_batch(false, "anthropic", false), prune_batch(false, "openai", true)), (8, 8));
+        let new = "claude-opus-5-5";
+        assert_eq!((prune_batch(true, "anthropic", new, true), prune_batch(false, "anthropic", new, true)), (1, usize::MAX));
+        assert_eq!((prune_batch(false, "anthropic", new, false), prune_batch(false, "openai", "", true)), (8, 8));
+        assert_eq!(prune_batch(false, "anthropic", "claude-haiku-4-5", true), 8, "200K window");
     }
 
     #[test]
