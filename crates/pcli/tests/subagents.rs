@@ -309,7 +309,8 @@ fn parallel_researchers_then_architect_dag() {
     let server = MockServer::start(|prompt, _, _| {
         if prompt.starts_with("research-") {
             std::thread::sleep(Duration::from_millis(250));
-            let tag = prompt.trim();
+            // Appended task guidance has newlines, which this hand-built JSON cannot hold.
+            let tag = prompt.split("\n\n<task_guidance>").next().unwrap_or("").trim();
             (200, format!("{{\"finding\": \"{tag}\"}}"))
         } else if prompt.starts_with("architect") {
             (200, r#"{"plan": "merged"}"#.to_string())
