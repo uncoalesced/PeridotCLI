@@ -5,9 +5,13 @@
 
 use pjson::{obj, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::io::Write;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const MAX_REDIRECTS: usize = 8;
 
 const ACCOUNT_PATHS: &[&str] = &[
     "/messages",
@@ -179,8 +183,15 @@ pub fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         || (seg[0] & 0xffc0) == 0xfe80 // link local fe80::/10
 }
 
-/// Static SSRF guard + account-path blocklist.
-pub fn check_wire_url(raw_url: &str, allow_private: bool) -> Result<(), String> {
+/// A URL split the way the guard reads it. `host` is decoded, lowercase, without brackets or a final dot.
+struct WireUrl<'a> {
+    scheme: String,
+    host: String,
+    port: &'a str,
+    path: &'a str,
+}
+
+fn split_wire_url(raw_url: &str) -> Result<WireUrl<'_>, String> {
     let u = raw_url.trim();
     let (scheme, rest) = u
         .split_once("://")
@@ -189,7 +200,7 @@ pub fn check_wire_url(raw_url: &str, allow_private: bool) -> Result<(), String> 
     if sl != "http" && sl != "https" {
         return Err(format!("wire: disallowed scheme '{scheme}'"));
     }
-    let (authority, path) = match rest.find('/') {
+    let (authority, path) = match rest.find(['/', '?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
@@ -199,17 +210,13 @@ pub fn check_wire_url(raw_url: &str, allow_private: bool) -> Result<(), String> 
     {
         return Err(format!("wire: unsafe URL authority in '{u}'"));
     }
-    let path_lower = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
-    if ACCOUNT_PATHS.iter().any(|ap| path_lower == *ap || path_lower.starts_with(&format!("{ap}/"))) {
-        return Err(format!("wire: blocked account/private path '{path_lower}'"));
-    }
-    let raw_host = if authority.starts_with('[') {
+    let (raw_host, port) = if authority.starts_with('[') {
         authority
             .split_once(']')
-            .map(|(h, _)| h.trim_start_matches('['))
-            .unwrap_or(authority)
+            .map(|(h, p)| (h.trim_start_matches('['), p.trim_start_matches(':')))
+            .unwrap_or((authority, ""))
     } else {
-        authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority)
+        authority.rsplit_once(':').unwrap_or((authority, ""))
     };
     let host = decode_host_stable(raw_host)
         .split('%')
@@ -219,6 +226,20 @@ pub fn check_wire_url(raw_url: &str, allow_private: bool) -> Result<(), String> 
         .to_ascii_lowercase();
     if host.is_empty() {
         return Err(format!("wire: empty host in '{u}'"));
+    }
+    // curl rewrites other characters (fullwidth digits, `{}`) and may end up at a private address.
+    if !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':')) {
+        return Err(format!("wire: unsafe characters in host of '{u}'"));
+    }
+    Ok(WireUrl { scheme: sl, host, port, path })
+}
+
+/// Static SSRF guard + account-path blocklist. Reads only the URL text; `curl_get` checks what DNS says.
+pub fn check_wire_url(raw_url: &str, allow_private: bool) -> Result<(), String> {
+    let WireUrl { host, path, .. } = split_wire_url(raw_url)?;
+    let path_lower = path.split(['?', '#']).next().unwrap_or(path).to_ascii_lowercase();
+    if ACCOUNT_PATHS.iter().any(|ap| path_lower == *ap || path_lower.starts_with(&format!("{ap}/"))) {
+        return Err(format!("wire: blocked account/private path '{path_lower}'"));
     }
     if !allow_private {
         if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host == "metadata.google.internal" {
@@ -595,15 +616,107 @@ fn pct_encode(s: &str) -> String {
     out
 }
 
-fn curl_get(url: &str, timeout_s: u64) -> Result<(u16, String), String> {
+/// Ask the OS for `host`'s addresses. Empty when it has none or does not answer within `wait`.
+fn lookup_host(host: &str, port: u16, wait: Duration) -> Vec<IpAddr> {
+    let (tx, rx) = mpsc::channel();
+    let target = (host.to_string(), port);
+    // std has no lookup timeout, so a slow lookup is left behind on its own thread.
+    std::thread::spawn(move || {
+        if let Ok(addrs) = target.to_socket_addrs() {
+            let _ = tx.send(addrs.map(|a| a.ip()).collect());
+        }
+    });
+    rx.recv_timeout(wait).unwrap_or_default()
+}
+
+/// Refuse `host` if any of its addresses is private, else return the curl `resolve` value that makes
+/// curl connect to exactly these addresses, so a second DNS answer cannot differ from the checked one.
+///
+/// Behind an HTTP proxy the proxy resolves the name and curl ignores this value, so a host that local
+/// DNS cannot resolve must still be allowed through. It is pinned to the broadcast address, where no
+/// connection succeeds: the proxy still works, and a direct request fails instead of using unchecked
+/// DNS. curl alone decides whether a proxy applies, so its proxy and `no_proxy` rules are not copied
+/// here. What the proxy itself resolves cannot be checked.
+fn pin_host(host: &str, port: u16, addrs: &[IpAddr]) -> Result<String, String> {
+    let blocked = |ip: &&IpAddr| match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(*v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(*v6),
+    };
+    if let Some(ip) = addrs.iter().find(blocked) {
+        return Err(format!("wire: blocked host '{host}': it resolves to private/reserved address {ip}"));
+    }
+    let list: Vec<String> = addrs
+        .iter()
+        .map(|ip| if ip.is_ipv6() { format!("[{ip}]") } else { ip.to_string() })
+        .collect();
+    let list = if list.is_empty() { Ipv4Addr::BROADCAST.to_string() } else { list.join(",") };
+    Ok(format!("{host}:{port}:{list}"))
+}
+
+/// GET `url`, running `check_wire_url` and the DNS check on it and on every redirect target before
+/// requesting it. `timeout_s` covers the whole chain, lookups included.
+fn curl_get(url: &str, timeout_s: u64, allow_private: bool) -> Result<(u16, String), String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_s);
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let mut url = url.to_string();
+    let mut resolved: BTreeMap<(String, u16), Vec<IpAddr>> = BTreeMap::new();
+    for _ in 0..=MAX_REDIRECTS {
+        check_wire_url(&url, allow_private)?;
+        let (status, body, redirect) = if allow_private {
+            curl_get_once(&url, None, left())?
+        } else {
+            let WireUrl { scheme, host, port, path } = split_wire_url(&url)?;
+            // `check_wire_url` has already judged a literal address; only names need DNS.
+            let is_name = host.parse::<IpAddr>().is_err() && parse_legacy_ipv4(&host).is_none();
+            let mut pin = None;
+            let mut note = String::new();
+            if is_name {
+                let port_no = match port {
+                    "" if scheme == "https" => 443,
+                    "" => 80,
+                    p => p.parse::<u16>().map_err(|_| format!("wire: bad port in '{url}'"))?,
+                };
+                // Half the time left, so that dead local DNS does not starve a proxy that would work.
+                let addrs = resolved
+                    .entry((host.clone(), port_no))
+                    .or_insert_with(|| lookup_host(&host, port_no, left() / 2));
+                pin = Some(pin_host(&host, port_no, addrs)?);
+                if addrs.is_empty() {
+                    note = format!("; local DNS could not resolve '{host}'");
+                }
+            }
+            // Request the host exactly as checked: curl would look up any other spelling by itself.
+            let host = if host.contains(':') { format!("[{host}]") } else { host };
+            let colon = if port.is_empty() { "" } else { ":" };
+            curl_get_once(&format!("{scheme}://{host}{colon}{port}{path}"), pin.as_deref(), left())
+                .map_err(|e| e + &note)?
+        };
+        if redirect.is_empty() {
+            return Ok((status, body));
+        }
+        url = redirect;
+    }
+    Err(format!("wire: too many redirects (over {MAX_REDIRECTS})"))
+}
+
+/// One request, no redirect following. `pin` is a curl `resolve` value. Returns status, body, and the absolute redirect target or "".
+fn curl_get_once(url: &str, pin: Option<&str>, timeout: Duration) -> Result<(u16, String, String), String> {
+    if timeout.as_millis() == 0 {
+        return Err("wire: timed out".into()); // curl reads max-time 0 as "no limit"
+    }
     if url.chars().any(|c| c < ' ' || c > '~') {
         return Err("wire: control/non-ASCII char in URL".into());
     }
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let cfg = format!(
-        "url = \"{}\"\nsilent\nshow-error\nlocation\nmax-time = {timeout_s}\nmax-filesize = 4194304\nheader = \"User-Agent: peridot-wire/0.1\"\nwrite-out = \"\\n%{{http_code}}\"\n",
-        url.replace('\\', "\\\\").replace('"', "\\\"")
+    // globoff: curl would expand `{127.0.0.1}` after the guard saw a harmless-looking host.
+    let mut cfg = format!(
+        "globoff\nurl = \"{}\"\nsilent\nshow-error\nmax-time = {:.3}\nmax-filesize = 4194304\nheader = \"User-Agent: peridot-wire/0.1\"\nwrite-out = \"\\n%{{http_code}} %{{redirect_url}}\"\n",
+        url.replace('\\', "\\\\").replace('"', "\\\""),
+        timeout.as_secs_f64()
     );
+    if let Some(pin) = pin {
+        cfg.push_str(&format!("resolve = \"{pin}\"\n"));
+    }
     let mut child = Command::new(curl)
         .args(["-q", "--config", "-"])
         .stdin(Stdio::piped())
@@ -619,9 +732,10 @@ fn curl_get(url: &str, timeout_s: u64) -> Result<(u16, String), String> {
         return Err(format!("wire: curl failed ({})", out.status));
     }
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let (body, code) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
+    let (body, tail) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
+    let (code, redirect) = tail.split_once(' ').unwrap_or((tail, ""));
     let status = code.trim().parse::<u16>().unwrap_or(0);
-    Ok((status, body.to_string()))
+    Ok((status, body.to_string(), redirect.trim().to_string()))
 }
 
 pub fn wire_search(query: &str, limit: usize, allow_private: bool) -> Result<Vec<SearchHit>, String> {
@@ -631,7 +745,7 @@ pub fn wire_search(query: &str, limit: usize, allow_private: bool) -> Result<Vec
     // Hacker News Algolia
     let hn_url = format!("https://hn.algolia.com/api/v1/search?query={q_enc}&hitsPerPage={}", limit.max(5));
     if check_wire_url(&hn_url, allow_private).is_ok() {
-        if let Ok((200, body)) = curl_get(&hn_url, 10) {
+        if let Ok((200, body)) = curl_get(&hn_url, 10, allow_private) {
             if let Ok(val) = pjson::parse(&body) {
                 let mut hits = Vec::new();
                 if let Some(arr) = val.get("hits").and_then(Value::as_arr) {
@@ -663,7 +777,7 @@ pub fn wire_search(query: &str, limit: usize, allow_private: bool) -> Result<Vec
     let reddit_url = format!("https://www.reddit.com/search.json?q={q_enc}&limit={}&sort=relevance", limit.max(5));
     let mut got_reddit = false;
     if check_wire_url(&reddit_url, allow_private).is_ok() {
-        if let Ok((200, body)) = curl_get(&reddit_url, 10) {
+        if let Ok((200, body)) = curl_get(&reddit_url, 10, allow_private) {
             if let Ok(val) = pjson::parse(&body) {
                 if let Some(children) = val.get("data").and_then(|d| d.get("children")).and_then(Value::as_arr) {
                     let mut hits = Vec::new();
@@ -693,7 +807,7 @@ pub fn wire_search(query: &str, limit: usize, allow_private: bool) -> Result<Vec
     if !got_reddit {
         let arctic = format!("https://arctic-shift.photon-reddit.com/api/posts/search?title={q_enc}&limit={}", limit.max(5));
         if check_wire_url(&arctic, allow_private).is_ok() {
-            if let Ok((200, body)) = curl_get(&arctic, 10) {
+            if let Ok((200, body)) = curl_get(&arctic, 10, allow_private) {
                 if let Ok(val) = pjson::parse(&body) {
                     if let Some(arr) = val.get("data").and_then(Value::as_arr) {
                         let mut hits = Vec::new();
@@ -720,7 +834,7 @@ pub fn wire_search(query: &str, limit: usize, allow_private: bool) -> Result<Vec
     // Wikipedia OpenSearch
     let wp_url = format!("https://en.wikipedia.org/w/api.php?action=opensearch&search={q_enc}&limit=5&format=json");
     if check_wire_url(&wp_url, allow_private).is_ok() {
-        if let Ok((200, body)) = curl_get(&wp_url, 10) {
+        if let Ok((200, body)) = curl_get(&wp_url, 10, allow_private) {
             if let Ok(val) = pjson::parse(&body) {
                 if let (Some(titles), Some(urls)) = (
                     val.as_arr().and_then(|a| a.get(1)).and_then(Value::as_arr),
@@ -755,14 +869,14 @@ pub fn wire_read_url(url: &str, query: Option<&str>, max_tokens: usize, allow_pr
         } else {
             format!("{}.json", url.trim_end_matches('/'))
         };
-        if let Ok((200, body)) = curl_get(&json_url, 15) {
+        if let Ok((200, body)) = curl_get(&json_url, 15, allow_private) {
             if let Ok((_title, md)) = parse_reddit_json_thread(&body) {
                 let sliced = slice_text_budget(&md, query, max_tokens);
                 return Ok(spotlight_envelope("reddit", url, &sliced));
             }
         }
     }
-    let (status, body) = curl_get(url, 15)?;
+    let (status, body) = curl_get(url, 15, allow_private)?;
     if !(200..300).contains(&status) {
         return Err(format!("wire: HTTP {status} reading {url}"));
     }
@@ -778,7 +892,7 @@ pub fn wire_cite_text(text: &str, allow_private: bool) -> Value {
         let verdict = if check_wire_url(&u, allow_private).is_err() {
             "BLOCKED"
         } else {
-            match curl_get(&u, 8) {
+            match curl_get(&u, 8, allow_private) {
                 Ok((200..=399, body)) => {
                     let low = body.to_ascii_lowercase();
                     if low.contains("page not found") && body.len() < 4000 {
@@ -993,7 +1107,7 @@ pub fn wire_feed(platform: &str, target: &str, limit: usize, allow_private: bool
             };
             let url = format!("https://www.reddit.com/r/{sub}/{sort}.json?limit={lim}");
             check_wire_url(&url, allow_private)?;
-            if let Ok((200, body)) = curl_get(&url, 12) {
+            if let Ok((200, body)) = curl_get(&url, 12, allow_private) {
                 if let Ok(hits) = parse_reddit_listing(&body, lim) {
                     if !hits.is_empty() {
                         return Ok(hits);
@@ -1002,7 +1116,7 @@ pub fn wire_feed(platform: &str, target: &str, limit: usize, allow_private: bool
             }
             let arctic = format!("https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub}&limit={lim}");
             check_wire_url(&arctic, allow_private)?;
-            let (status, body) = curl_get(&arctic, 12)?;
+            let (status, body) = curl_get(&arctic, 12, allow_private)?;
             if status != 200 {
                 return Err(format!("wire_feed reddit: HTTP {status} (live and archive fallback failed)"));
             }
@@ -1032,7 +1146,7 @@ pub fn wire_feed(platform: &str, target: &str, limit: usize, allow_private: bool
                 _ => format!("https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage={lim}"),
             };
             check_wire_url(&url, allow_private)?;
-            let (status, body) = curl_get(&url, 12)?;
+            let (status, body) = curl_get(&url, 12, allow_private)?;
             if status != 200 {
                 return Err(format!("wire_feed hn: HTTP {status}"));
             }
@@ -1047,7 +1161,7 @@ pub fn wire_feed(platform: &str, target: &str, limit: usize, allow_private: bool
             }
             let url = format!("https://api.github.com/repos/{repo}/releases?per_page={lim}");
             check_wire_url(&url, allow_private)?;
-            let (status, body) = curl_get(&url, 12)?;
+            let (status, body) = curl_get(&url, 12, allow_private)?;
             if status != 200 {
                 return Err(format!("wire_feed github: HTTP {status}"));
             }
@@ -1060,7 +1174,7 @@ pub fn wire_feed(platform: &str, target: &str, limit: usize, allow_private: bool
                 pct_encode(q)
             );
             check_wire_url(&url, allow_private)?;
-            let (status, body) = curl_get(&url, 15)?;
+            let (status, body) = curl_get(&url, 15, allow_private)?;
             if status != 200 {
                 return Err(format!("wire_feed arxiv: HTTP {status}"));
             }
@@ -1068,7 +1182,7 @@ pub fn wire_feed(platform: &str, target: &str, limit: usize, allow_private: bool
         }
         "rss" => {
             check_wire_url(tgt, allow_private)?;
-            let (status, body) = curl_get(tgt, 15)?;
+            let (status, body) = curl_get(tgt, 15, allow_private)?;
             if !(200..300).contains(&status) {
                 return Err(format!("wire_feed rss: HTTP {status}"));
             }
@@ -1155,6 +1269,15 @@ mod tests {
         assert!(check_wire_url("http://0x7f.1/", false).is_err());
         assert!(check_wire_url("http://0177.0.0.1/", false).is_err());
         assert!(check_wire_url("http://127.1/", false).is_err());
+        // No path: the query or fragment must not hide the host
+        assert!(check_wire_url("http://127.0.0.1?x", false).is_err());
+        assert!(check_wire_url("http://127.0.0.1#x", false).is_err());
+        // Hosts curl would rewrite: fullwidth digits, ideographic full stop, globs
+        assert!(check_wire_url("http://%EF%BC%91%EF%BC%92%EF%BC%97.0.0.1/", false).is_err());
+        assert!(check_wire_url("http://127%E3%80%820.0.1/", false).is_err());
+        assert!(check_wire_url("http://{127.0.0.1}/", false).is_err());
+        assert!(check_wire_url("http://xn--caf-dma.example:8080/", false).is_ok());
+        assert!(check_wire_url("http://[2606:4700::1111]/", false).is_ok());
         // IPv6 loopback / mapped
         assert!(check_wire_url("http://[::1]/", false).is_err());
         assert!(check_wire_url("http://[::ffff:127.0.0.1]/", false).is_err());
@@ -1163,6 +1286,27 @@ mod tests {
         // Account paths
         assert!(check_wire_url("https://www.reddit.com/settings/privacy", false).is_err());
         assert!(check_wire_url("https://github.com/billing", false).is_err());
+    }
+
+    #[test]
+    fn dns_answers_are_checked_and_pinned() {
+        let ips = |list: &[&str]| list.iter().map(|s| s.parse().unwrap()).collect::<Vec<IpAddr>>();
+        for bad in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "::ffff:127.0.0.1", "fd00:ec2::254"] {
+            assert!(pin_host("evil.test", 80, &ips(&[bad])).is_err(), "{bad}");
+            // One private address among public ones is enough
+            assert!(pin_host("evil.test", 80, &ips(&["1.1.1.1", bad])).is_err(), "{bad}");
+        }
+        assert_eq!(
+            pin_host("ok.test", 443, &ips(&["1.1.1.1", "2606:4700::1111"])).unwrap(),
+            "ok.test:443:1.1.1.1,[2606:4700::1111]"
+        );
+        // Unresolved: only a proxy can serve it
+        assert_eq!(pin_host("ok.test", 80, &[]).unwrap(), "ok.test:80:255.255.255.255");
+        // Every spelling of a host is requested and pinned as one
+        for url in ["http://ok.test:81/a?b", "http://OK.test.:81/a?b", "http://%6Fk.test:81/a?b"] {
+            let u = split_wire_url(url).unwrap();
+            assert_eq!((u.host.as_str(), u.port, u.path), ("ok.test", "81", "/a?b"), "{url}");
+        }
     }
 
     #[test]
