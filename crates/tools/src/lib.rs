@@ -791,7 +791,7 @@ pub fn specs() -> Vec<(&'static str, &'static str, Value)> {
         ("edit", "Replace one exact, unique occurrence of old_text with new_text in a file.",
             schema(&[("path", "string", "File path"), ("old_text", "string", "Exact text to replace; must occur once"), ("new_text", "string", "Replacement")], &["path", "old_text", "new_text"])),
         ("bash", "Run a shell command (sh on Linux/macOS/Termux, cmd.exe on Windows) in the workspace.",
-            schema(&[("command", "string", "Command line"), ("timeout_s", "integer", "Timeout in seconds (default 120)"), ("idle_timeout_s", "integer", "Kill after this many seconds with no output (default 300, 0 = off)")], &["command"])),
+            schema(&[("command", "string", "Command line"), ("timeout_s", "integer", "Timeout in seconds (default 120)"), ("idle_timeout_s", "integer", "Kill after this many seconds with no output (default 300, 0 = off). Output redirected to a file counts as none: use 0 for long silent commands")], &["command"])),
         ("grep", "Find lines containing a literal string in a file or folder (recursive).",
             schema(&[("pattern", "string", "Literal text to find"), ("path", "string", "File or folder (default: workspace)")], &["pattern"])),
         ("ls", "List one folder: names (folders end in /) and file sizes.",
@@ -1801,6 +1801,12 @@ mod tests {
         assert!(!r.timed_out);
         assert!(r.output.contains("before"), "{:?}", r.output);
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn bash_schema_says_redirected_output_is_silence() {
+        let (_, _, schema) = specs().into_iter().find(|s| s.0 == "bash").unwrap();
+        assert!(pjson::dumps(&schema).contains("redirected to a file counts as none"));
     }
 
     #[test]
