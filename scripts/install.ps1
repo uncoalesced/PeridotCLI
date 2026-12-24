@@ -79,7 +79,9 @@ if ($IsLocalRepo) {
         Remove-Item $ZipPath -Force -ErrorAction SilentlyContinue
     }
 
-    if (-not $Downloaded) {
+    if ($Downloaded) {
+        Copy-BundledSkills (Join-Path $InstallDir "skills") (Join-Path $PrdtHome "skills")
+    } else {
         $CloneDir = Join-Path $TmpDir "PeridotCLI-src"
         if (Test-Path $CloneDir) { Remove-Item $CloneDir -Recurse -Force }
         git clone --depth 1 "https://github.com/uncoalesced/PeridotCLI.git" $CloneDir

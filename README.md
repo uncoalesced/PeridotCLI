@@ -2,9 +2,9 @@
 
 <img src="assets/logos/Peridot_CLI_LogoX1.png" alt="Peridot CLI" width="640">
 
-### `PERIDOT CLI v0.1.0` - Local-First Sovereign Terminal Coding Agent
+### `PERIDOT CLI v0.1.1` - Local-First Sovereign Terminal Coding Agent
 
-[![VERSION](https://img.shields.io/badge/VERSION-v0.1.0-00FF19?style=for-the-badge&labelColor=0a0a0a)](CHANGELOG.md)
+[![VERSION](https://img.shields.io/badge/VERSION-v0.1.1-00FF19?style=for-the-badge&labelColor=0a0a0a)](CHANGELOG.md)
 [![ZERO_DEPS](https://img.shields.io/badge/CRATES.IO-ZERO__DEPS-8C87C9?style=for-the-badge&labelColor=0a0a0a)](Cargo.toml)
 [![TELEMETRY](https://img.shields.io/badge/TELEMETRY-ZERO-EF2D56?style=for-the-badge&labelColor=0a0a0a)](SECURITY.md)
 [![MSRV](https://img.shields.io/badge/RUST-1.77%2B-F19143?style=for-the-badge&labelColor=0a0a0a)](Cargo.toml)
@@ -38,7 +38,7 @@ Most terminal coding agents drag in Node.js, Python virtual environments, or hun
 
 ```text
 +------------------------------------------------------------------------------+
-|                            PERIDOT CLI  (v0.1.0)                             |
+|                            PERIDOT CLI  (v0.1.1)                             |
 |                Rust std-only · 7 workspace crates · 0 deps                   |
 +------------------------------------------------------------------------------+
 |  [TUI / CLI]  peridot / prdt  ·  Win32 + POSIX termios + Kitty CSI-u macOS   |
@@ -91,7 +91,7 @@ Most terminal coding agents drag in Node.js, Python virtual environments, or hun
 
 ```text
 +------------------------------------------------------------------------------+
-|  PERIDOT CLI v0.1.0 · local/llama-server · [auto] · sandy-shores / peridot   |
+|  PERIDOT CLI v0.1.1 · local/llama-server · [auto] · sandy-shores / peridot   |
 +------------------------------------------------------------------------------+
 |  > Analyze [Pasted text #1] and fix the bug shown in [Image #1]              |
 |  Tip: Press Up to inspect/edit [Pasted text #1], or Alt+V / Option+V image.  |

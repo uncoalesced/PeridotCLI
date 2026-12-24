@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.1.1 (2026-12-24)
 
 - **Security (Agent Wire):** the private-address guard now runs on every redirect. Before, `curl` followed redirects on its own, so a web page could send `wire_read`, `wire_feed`, `wire_search` or `wire_cite` to loopback, a local network or a cloud metadata address. Affects v0.1.0 with `[wire] enabled = true`.
 - **Security (Agent Wire):** three URL forms no longer slip past the same guard: a private address with a query or fragment but no path (`http://127.0.0.1?x`), curl's `{}` and `[]` patterns in the host, and percent-encoded Unicode digits or dots that curl turns into a private address.
@@ -12,6 +12,10 @@
 - **New startup banner:** the ANSI-shadow wordmark and slash-drawn gem are replaced by half-block art that uses no ambiguous-width glyphs, so it lines up in every monospace font. Terminals under 76 columns get a one-line banner instead of a wrapped one.
 - **Fixed:** the banner blink never ran when a startup tip or a wrapped status line was shown, because the gem's row was computed before they scrolled the screen.
 - **Changed:** the `peridot setup` and `peridot onboarding` headers are plain lines headed `>_ PERIDOT CLI`; the setup box had rows of different widths.
+- **Release archives:** the downloads now include the `skills` and `scripts` folders, which the v0.1.0 archives left out.
+- **Fixed:** the Windows installer copies the bundled skills to `~/.prdt/skills`, where Peridot looks for them, when it installs from a release download.
+- **Fixed:** `pmem-mcp` compiles on Rust 1.77, the declared minimum. CI now builds with 1.77 on every pull request.
+- **Fixed:** the MCP server and client report the real Peridot version instead of a fixed `0.1.0`.
 
 ## v0.1.0 (2026-12-19)
 
