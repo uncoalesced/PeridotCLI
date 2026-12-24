@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::{Command, Stdio};
 use std::io::Write;
+use std::time::{Duration, Instant};
+
+const MAX_REDIRECTS: usize = 8;
 
 const ACCOUNT_PATHS: &[&str] = &[
     "/messages",
@@ -189,7 +192,7 @@ pub fn check_wire_url(raw_url: &str, allow_private: bool) -> Result<(), String> 
     if sl != "http" && sl != "https" {
         return Err(format!("wire: disallowed scheme '{scheme}'"));
     }
-    let (authority, path) = match rest.find('/') {
+    let (authority, path) = match rest.find(['/', '?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
@@ -199,7 +202,7 @@ pub fn check_wire_url(raw_url: &str, allow_private: bool) -> Result<(), String> 
     {
         return Err(format!("wire: unsafe URL authority in '{u}'"));
     }
-    let path_lower = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
+    let path_lower = path.split(['?', '#']).next().unwrap_or(path).to_ascii_lowercase();
     if ACCOUNT_PATHS.iter().any(|ap| path_lower == *ap || path_lower.starts_with(&format!("{ap}/"))) {
         return Err(format!("wire: blocked account/private path '{path_lower}'"));
     }
@@ -219,6 +222,10 @@ pub fn check_wire_url(raw_url: &str, allow_private: bool) -> Result<(), String> 
         .to_ascii_lowercase();
     if host.is_empty() {
         return Err(format!("wire: empty host in '{u}'"));
+    }
+    // curl rewrites other characters (fullwidth digits, `{}`) and may end up at a private address.
+    if !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':')) {
+        return Err(format!("wire: unsafe characters in host of '{u}'"));
     }
     if !allow_private {
         if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host == "metadata.google.internal" {
@@ -595,14 +602,36 @@ fn pct_encode(s: &str) -> String {
     out
 }
 
-fn curl_get(url: &str, timeout_s: u64) -> Result<(u16, String), String> {
+/// GET `url`, running `check_wire_url` on it and on every redirect target before requesting it.
+/// `timeout_s` covers the whole chain.
+fn curl_get(url: &str, timeout_s: u64, allow_private: bool) -> Result<(u16, String), String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_s);
+    let mut url = url.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        check_wire_url(&url, allow_private)?;
+        let (status, body, redirect) = curl_get_once(&url, deadline.saturating_duration_since(Instant::now()))?;
+        if redirect.is_empty() {
+            return Ok((status, body));
+        }
+        url = redirect;
+    }
+    Err(format!("wire: too many redirects (over {MAX_REDIRECTS})"))
+}
+
+/// One request, no redirect following. Returns status, body, and the absolute redirect target or "".
+fn curl_get_once(url: &str, timeout: Duration) -> Result<(u16, String, String), String> {
+    if timeout.as_millis() == 0 {
+        return Err("wire: timed out".into()); // curl reads max-time 0 as "no limit"
+    }
     if url.chars().any(|c| c < ' ' || c > '~') {
         return Err("wire: control/non-ASCII char in URL".into());
     }
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    // globoff: curl would expand `{127.0.0.1}` after the guard saw a harmless-looking host.
     let cfg = format!(
-        "url = \"{}\"\nsilent\nshow-error\nlocation\nmax-time = {timeout_s}\nmax-filesize = 4194304\nheader = \"User-Agent: peridot-wire/0.1\"\nwrite-out = \"\\n%{{http_code}}\"\n",
-        url.replace('\\', "\\\\").replace('"', "\\\"")
+        "globoff\nurl = \"{}\"\nsilent\nshow-error\nmax-time = {:.3}\nmax-filesize = 4194304\nheader = \"User-Agent: peridot-wire/0.1\"\nwrite-out = \"\\n%{{http_code}} %{{redirect_url}}\"\n",
+        url.replace('\\', "\\\\").replace('"', "\\\""),
+        timeout.as_secs_f64()
     );
     let mut child = Command::new(curl)
         .args(["-q", "--config", "-"])
@@ -619,9 +648,10 @@ fn curl_get(url: &str, timeout_s: u64) -> Result<(u16, String), String> {
         return Err(format!("wire: curl failed ({})", out.status));
     }
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let (body, code) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
+    let (body, tail) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
+    let (code, redirect) = tail.split_once(' ').unwrap_or((tail, ""));
     let status = code.trim().parse::<u16>().unwrap_or(0);
-    Ok((status, body.to_string()))
+    Ok((status, body.to_string(), redirect.trim().to_string()))
 }
 
 pub fn wire_search(query: &str, limit: usize, allow_private: bool) -> Result<Vec<SearchHit>, String> {
@@ -631,7 +661,7 @@ pub fn wire_search(query: &str, limit: usize, allow_private: bool) -> Result<Vec
     // Hacker News Algolia
     let hn_url = format!("https://hn.algolia.com/api/v1/search?query={q_enc}&hitsPerPage={}", limit.max(5));
     if check_wire_url(&hn_url, allow_private).is_ok() {
-        if let Ok((200, body)) = curl_get(&hn_url, 10) {
+        if let Ok((200, body)) = curl_get(&hn_url, 10, allow_private) {
             if let Ok(val) = pjson::parse(&body) {
                 let mut hits = Vec::new();
                 if let Some(arr) = val.get("hits").and_then(Value::as_arr) {
@@ -663,7 +693,7 @@ pub fn wire_search(query: &str, limit: usize, allow_private: bool) -> Result<Vec
     let reddit_url = format!("https://www.reddit.com/search.json?q={q_enc}&limit={}&sort=relevance", limit.max(5));
     let mut got_reddit = false;
     if check_wire_url(&reddit_url, allow_private).is_ok() {
-        if let Ok((200, body)) = curl_get(&reddit_url, 10) {
+        if let Ok((200, body)) = curl_get(&reddit_url, 10, allow_private) {
             if let Ok(val) = pjson::parse(&body) {
                 if let Some(children) = val.get("data").and_then(|d| d.get("children")).and_then(Value::as_arr) {
                     let mut hits = Vec::new();
@@ -693,7 +723,7 @@ pub fn wire_search(query: &str, limit: usize, allow_private: bool) -> Result<Vec
     if !got_reddit {
         let arctic = format!("https://arctic-shift.photon-reddit.com/api/posts/search?title={q_enc}&limit={}", limit.max(5));
         if check_wire_url(&arctic, allow_private).is_ok() {
-            if let Ok((200, body)) = curl_get(&arctic, 10) {
+            if let Ok((200, body)) = curl_get(&arctic, 10, allow_private) {
                 if let Ok(val) = pjson::parse(&body) {
                     if let Some(arr) = val.get("data").and_then(Value::as_arr) {
                         let mut hits = Vec::new();
@@ -720,7 +750,7 @@ pub fn wire_search(query: &str, limit: usize, allow_private: bool) -> Result<Vec
     // Wikipedia OpenSearch
     let wp_url = format!("https://en.wikipedia.org/w/api.php?action=opensearch&search={q_enc}&limit=5&format=json");
     if check_wire_url(&wp_url, allow_private).is_ok() {
-        if let Ok((200, body)) = curl_get(&wp_url, 10) {
+        if let Ok((200, body)) = curl_get(&wp_url, 10, allow_private) {
             if let Ok(val) = pjson::parse(&body) {
                 if let (Some(titles), Some(urls)) = (
                     val.as_arr().and_then(|a| a.get(1)).and_then(Value::as_arr),
@@ -755,14 +785,14 @@ pub fn wire_read_url(url: &str, query: Option<&str>, max_tokens: usize, allow_pr
         } else {
             format!("{}.json", url.trim_end_matches('/'))
         };
-        if let Ok((200, body)) = curl_get(&json_url, 15) {
+        if let Ok((200, body)) = curl_get(&json_url, 15, allow_private) {
             if let Ok((_title, md)) = parse_reddit_json_thread(&body) {
                 let sliced = slice_text_budget(&md, query, max_tokens);
                 return Ok(spotlight_envelope("reddit", url, &sliced));
             }
         }
     }
-    let (status, body) = curl_get(url, 15)?;
+    let (status, body) = curl_get(url, 15, allow_private)?;
     if !(200..300).contains(&status) {
         return Err(format!("wire: HTTP {status} reading {url}"));
     }
@@ -778,7 +808,7 @@ pub fn wire_cite_text(text: &str, allow_private: bool) -> Value {
         let verdict = if check_wire_url(&u, allow_private).is_err() {
             "BLOCKED"
         } else {
-            match curl_get(&u, 8) {
+            match curl_get(&u, 8, allow_private) {
                 Ok((200..=399, body)) => {
                     let low = body.to_ascii_lowercase();
                     if low.contains("page not found") && body.len() < 4000 {
@@ -993,7 +1023,7 @@ pub fn wire_feed(platform: &str, target: &str, limit: usize, allow_private: bool
             };
             let url = format!("https://www.reddit.com/r/{sub}/{sort}.json?limit={lim}");
             check_wire_url(&url, allow_private)?;
-            if let Ok((200, body)) = curl_get(&url, 12) {
+            if let Ok((200, body)) = curl_get(&url, 12, allow_private) {
                 if let Ok(hits) = parse_reddit_listing(&body, lim) {
                     if !hits.is_empty() {
                         return Ok(hits);
@@ -1002,7 +1032,7 @@ pub fn wire_feed(platform: &str, target: &str, limit: usize, allow_private: bool
             }
             let arctic = format!("https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub}&limit={lim}");
             check_wire_url(&arctic, allow_private)?;
-            let (status, body) = curl_get(&arctic, 12)?;
+            let (status, body) = curl_get(&arctic, 12, allow_private)?;
             if status != 200 {
                 return Err(format!("wire_feed reddit: HTTP {status} (live and archive fallback failed)"));
             }
@@ -1032,7 +1062,7 @@ pub fn wire_feed(platform: &str, target: &str, limit: usize, allow_private: bool
                 _ => format!("https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage={lim}"),
             };
             check_wire_url(&url, allow_private)?;
-            let (status, body) = curl_get(&url, 12)?;
+            let (status, body) = curl_get(&url, 12, allow_private)?;
             if status != 200 {
                 return Err(format!("wire_feed hn: HTTP {status}"));
             }
@@ -1047,7 +1077,7 @@ pub fn wire_feed(platform: &str, target: &str, limit: usize, allow_private: bool
             }
             let url = format!("https://api.github.com/repos/{repo}/releases?per_page={lim}");
             check_wire_url(&url, allow_private)?;
-            let (status, body) = curl_get(&url, 12)?;
+            let (status, body) = curl_get(&url, 12, allow_private)?;
             if status != 200 {
                 return Err(format!("wire_feed github: HTTP {status}"));
             }
@@ -1060,7 +1090,7 @@ pub fn wire_feed(platform: &str, target: &str, limit: usize, allow_private: bool
                 pct_encode(q)
             );
             check_wire_url(&url, allow_private)?;
-            let (status, body) = curl_get(&url, 15)?;
+            let (status, body) = curl_get(&url, 15, allow_private)?;
             if status != 200 {
                 return Err(format!("wire_feed arxiv: HTTP {status}"));
             }
@@ -1068,7 +1098,7 @@ pub fn wire_feed(platform: &str, target: &str, limit: usize, allow_private: bool
         }
         "rss" => {
             check_wire_url(tgt, allow_private)?;
-            let (status, body) = curl_get(tgt, 15)?;
+            let (status, body) = curl_get(tgt, 15, allow_private)?;
             if !(200..300).contains(&status) {
                 return Err(format!("wire_feed rss: HTTP {status}"));
             }
@@ -1155,6 +1185,15 @@ mod tests {
         assert!(check_wire_url("http://0x7f.1/", false).is_err());
         assert!(check_wire_url("http://0177.0.0.1/", false).is_err());
         assert!(check_wire_url("http://127.1/", false).is_err());
+        // No path: the query or fragment must not hide the host
+        assert!(check_wire_url("http://127.0.0.1?x", false).is_err());
+        assert!(check_wire_url("http://127.0.0.1#x", false).is_err());
+        // Hosts curl would rewrite: fullwidth digits, ideographic full stop, globs
+        assert!(check_wire_url("http://%EF%BC%91%EF%BC%92%EF%BC%97.0.0.1/", false).is_err());
+        assert!(check_wire_url("http://127%E3%80%820.0.1/", false).is_err());
+        assert!(check_wire_url("http://{127.0.0.1}/", false).is_err());
+        assert!(check_wire_url("http://xn--caf-dma.example:8080/", false).is_ok());
+        assert!(check_wire_url("http://[2606:4700::1111]/", false).is_ok());
         // IPv6 loopback / mapped
         assert!(check_wire_url("http://[::1]/", false).is_err());
         assert!(check_wire_url("http://[::ffff:127.0.0.1]/", false).is_err());
