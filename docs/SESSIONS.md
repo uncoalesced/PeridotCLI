@@ -34,7 +34,8 @@ Fields by type:
 ## Checkpoints, Context Budgeting, and Traces
 
 - **Checkpoints (`<data_dir>/checkpoints/<id>/`):** Stored independently under a validated `checkpoint_id` (even when `[sessions] enabled = false`) so `/checkpoints`, `/restore <id>`, `/diff [id]`, and `/undo --changes` work across file edits without traversing or copying `is_secret_file` blobs.
-- **Usage & `/context`:** Per-turn API token counts (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`) are emitted via `Event::Usage` and tracked alongside `/context [budget|explain <section>]` section bytes and pruning statistics (`PruneStats`).
+- **Usage & `/context`:** Per-turn API token counts (`input`: every prompt token, cached or not; `output`; `cached_input`: read from the prompt cache; `cache_write`: written to it) are emitted via `Event::Usage` and tracked alongside `/context [budget|explain <section>]` section bytes and pruning statistics (`PruneStats`).
+- **Prompt caching:** on by default for Anthropic (`[cache] enabled = true`). Switch it off for a proxy that rejects `cache_control`. With it on, old tool outputs are not pruned on Anthropic; other cloud providers prune 8 at a time and local models one at a time.
 - **Flight Recorder (`<data_dir>/traces/<run-id>.trace.jsonl`):** Stored in a sibling directory outside `sessions/` so `peridot sessions` and `session_search` stay clean. Disabled by default (`[trace] enabled = false`), scrubbed for secret shapes and `ctx.secret_vars` on both write and `peridot trace --export`.
 
 ## Privacy Note
