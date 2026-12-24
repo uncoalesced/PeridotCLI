@@ -40,7 +40,8 @@ fn preserves_thinking(model: &str) -> bool {
 }
 
 /// Claude 4.5 and older take a token budget. Newer models reject it and take `adaptive`.
-fn takes_budget(model: &str) -> bool {
+/// The older ones also have a 200K context window and mostly reject `effort`.
+pub fn takes_budget(model: &str) -> bool {
     ["claude-3", "-4-0", "-4-1", "-4-5", "-4-2025"].iter().any(|m| model.contains(m))
 }
 
@@ -145,7 +146,8 @@ pub fn build_body(req: &ChatRequest, model: &str) -> Value {
     let budgeted = takes_budget(model);
     let effort = req.effort.as_deref().unwrap_or("medium").to_ascii_lowercase();
     let effort = match effort.as_str() {
-        "low" => Some("low"),
+        // Newer models may think even when not asked to, so "fast" has to ask for the least.
+        "fast" | "low" => Some("low"),
         "medium" => Some("medium"),
         "high" => Some("high"),
         "max" | "xhigh" => Some("max"),
@@ -169,7 +171,7 @@ pub fn build_body(req: &ChatRequest, model: &str) -> Value {
     } else if thinking {
         body.set("thinking", obj([("type", "adaptive".into())]));
     }
-    if thinking {
+    if !budgeted {
         if let Some(e) = effort {
             body.set("output_config", obj([("effort", e.into())]));
         }
@@ -293,11 +295,13 @@ mod tests {
         let mut fast = req();
         fast.effort = Some("fast".into());
         fast.thinking = false;
-        // "fast" asks for no effort, but these models think anyway and need the binding setting.
+        // These models think even on "fast", so they need the binding setting and the lowest effort.
         let fast_body = build_body(&fast, "claude-opus-5-5");
         assert!(fast_body.get("thinking").unwrap().get("block_binding").is_some());
-        assert!(fast_body.get("output_config").is_none());
-        assert!(build_body(&fast, "claude-sonnet-5").get("thinking").is_none());
+        assert_eq!(fast_body.get("output_config").unwrap().get("effort").unwrap().as_str(), Some("low"));
+        let unasked = build_body(&fast, "claude-sonnet-5");
+        assert!(unasked.get("thinking").is_none());
+        assert_eq!(unasked.get("output_config").unwrap().get("effort").unwrap().as_str(), Some("low"));
         assert_eq!(seen.header("anthropic-beta"), Some(format!("{FALLBACK_BETA},{BINDING_BETA}")));
         assert_eq!(betas("claude-haiku-5-5"), BINDING_BETA);
         assert_eq!(betas("claude-haiku-4-5-20251001"), "");
@@ -362,7 +366,11 @@ mod tests {
         custom.effort = Some("bogus".into());
         let b2 = build_body(&custom, "claude-haiku-4-5-20251001");
         assert_eq!(b2.get("thinking").unwrap().get("budget_tokens").unwrap().as_int(), Some(3072));
-        assert!(b2.get("output_config").is_none(), "invalid effort must not be sent verbatim");
+        assert!(build_body(&custom, "claude-sonnet-5").get("output_config").is_none(), "invalid effort must not be sent verbatim");
+        custom.effort = Some("high".into());
+        let old = build_body(&custom, "claude-haiku-4-5-20251001");
+        assert!(old.get("thinking").is_some());
+        assert!(old.get("output_config").is_none(), "Haiku 4.5 rejects effort");
     }
 
     #[test]
