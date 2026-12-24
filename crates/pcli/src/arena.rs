@@ -1129,6 +1129,7 @@ mod tests {
                 input: tokens,
                 output: 0,
                 cached_input: 0,
+                cache_write: 0,
             },
             diff: String::new(),
             checks: Vec::new(),
