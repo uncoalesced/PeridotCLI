@@ -864,7 +864,8 @@ pub fn search_sessions(sessions_dir: &Path, query: &str, limit: usize) -> Result
             if !matches!(kind, "user" | "assistant") {
                 continue;
             }
-            let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+            // Appended task guidance is ours, not the user's, and must not match a search.
+            let text = crate::prompts::strip_guidance(v.get("text").and_then(|x| x.as_str()).unwrap_or(""));
             if text.is_empty() {
                 continue;
             }
