@@ -13,6 +13,7 @@
 - **Fixed:** the banner blink never ran when a startup tip or a wrapped status line was shown, because the gem's row was computed before they scrolled the screen.
 - **Changed:** the `peridot setup` and `peridot onboarding` headers are plain lines headed `>_ PERIDOT CLI`; the setup box had rows of different widths.
 - **Release archives:** the downloads now include the `skills` and `scripts` folders, which the v0.1.0 archives left out.
+- **Fixed:** the Windows installer copies the bundled skills to `~/.prdt/skills`, where Peridot looks for them, when it installs from a release download.
 - **Fixed:** `pmem-mcp` compiles on Rust 1.77, the declared minimum. CI now builds with 1.77 on every pull request.
 - **Fixed:** the MCP server and client report the real Peridot version instead of a fixed `0.1.0`.
 
