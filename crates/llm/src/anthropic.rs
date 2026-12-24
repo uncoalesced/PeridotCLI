@@ -27,6 +27,34 @@ fn uses_fallback(model: &str) -> bool {
     FALLBACK_MODELS.contains(&model)
 }
 
+/// Models that reject thinking whose earlier `system`, `tools` or messages have changed.
+/// Peridot changes them (pruning, `/compact`, resume), so the API is told to drop those blocks.
+const PRESERVED_THINKING_MODELS: [&str; 9] = [
+    "claude-fable-5-2", "claude-fable-5-1", "claude-mythos-5-2", "claude-mythos-5-1", "claude-opus-5-6",
+    "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5",
+];
+pub const BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+fn preserves_thinking(model: &str) -> bool {
+    PRESERVED_THINKING_MODELS.contains(&model)
+}
+
+/// Claude 4.5 and older take a token budget. Newer models reject it and take `adaptive`.
+fn takes_budget(model: &str) -> bool {
+    ["claude-3", "-4-0", "-4-1", "-4-5", "-4-2025"].iter().any(|m| model.contains(m))
+}
+
+fn betas(model: &str) -> String {
+    let mut b = Vec::new();
+    if uses_fallback(model) {
+        b.push(FALLBACK_BETA);
+    }
+    if preserves_thinking(model) {
+        b.push(BINDING_BETA);
+    }
+    b.join(",")
+}
+
 pub fn build_body(req: &ChatRequest, model: &str) -> Value {
     let mut msgs = Vec::new();
     for m in &req.messages {
@@ -94,35 +122,56 @@ pub fn build_body(req: &ChatRequest, model: &str) -> Value {
         }
     }
     let mut body = obj([("model", model.into()), ("max_tokens", Value::Int(req.max_tokens)), ("messages", Value::Arr(msgs))]);
+    let marker = || obj([("type", "ephemeral".into())]);
+    if req.cache {
+        // Automatic caching: the breakpoint follows the end of the growing conversation.
+        // shortcut: a turn adding 20+ blocks outruns the API's lookback and misses the history
+        // once; add a second breakpoint if wide parallel tool turns show up in usage.
+        body.set("cache_control", marker());
+    }
     if !req.system.is_empty() {
-        body.set("system", req.system.as_str().into());
+        if req.cache {
+            // A second breakpoint, so tools and system are reused when the history is not.
+            let block = obj([("type", "text".into()), ("text", req.system.as_str().into()), ("cache_control", marker())]);
+            body.set("system", Value::Arr(vec![block]));
+        } else {
+            body.set("system", req.system.as_str().into());
+        }
     }
     if uses_fallback(model) {
         // On a safety refusal the API reruns the request on a fallback model it picks.
         body.set("fallbacks", "default".into());
     }
-    if req.thinking && req.max_tokens > 1024 {
-        let eff_raw = req.effort.as_deref().unwrap_or("medium");
-        let eff = match eff_raw.to_ascii_lowercase().as_str() {
-            "low" => Some("low"),
-            "medium" => Some("medium"),
-            "high" => Some("high"),
-            "max" | "xhigh" => Some("max"),
-            _ => None,
-        };
-        let raw_budget = match eff.unwrap_or("medium") {
+    let budgeted = takes_budget(model);
+    let effort = req.effort.as_deref().unwrap_or("medium").to_ascii_lowercase();
+    let effort = match effort.as_str() {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "max" | "xhigh" => Some("max"),
+        _ => None,
+    };
+    // A budget needs room under `max_tokens`; adaptive thinking does not.
+    let thinking = req.thinking && (!budgeted || req.max_tokens > 1024);
+    if thinking && budgeted {
+        let raw_budget = match effort.unwrap_or("medium") {
             "low" => 2048,
             "high" => 16384,
             "max" => 32768,
             _ => 8192,
         };
         let budget = raw_budget.min(req.max_tokens - 1024).max(1024);
-        body.set(
-            "thinking",
-            obj([("type", "enabled".into()), ("budget_tokens", Value::Int(budget))]),
-        );
-        if let Some(valid_eff) = eff {
-            body.set("output_config", obj([("effort", valid_eff.into())]));
+        body.set("thinking", obj([("type", "enabled".into()), ("budget_tokens", Value::Int(budget))]));
+    } else if preserves_thinking(model) {
+        // These models think even when `thinking` is left out, so the setting always goes.
+        let binding = obj([("prefix_mismatch_behavior", "drop_block".into())]);
+        body.set("thinking", obj([("type", "adaptive".into()), ("block_binding", binding)]));
+    } else if thinking {
+        body.set("thinking", obj([("type", "adaptive".into())]));
+    }
+    if thinking {
+        if let Some(e) = effort {
+            body.set("output_config", obj([("effort", e.into())]));
         }
     }
     if !req.tools.is_empty() {
@@ -165,11 +214,14 @@ pub fn parse_reply(v: &Value) -> Result<ChatResponse, String> {
         None => Stop::Other("missing stop_reason".into()),
     };
     let usage = v.get("usage").and_then(|u| {
-        build_usage(
-            opt_u64(u.get("input_tokens")),
-            opt_u64(u.get("output_tokens")),
-            opt_u64(u.get("cache_read_input_tokens")),
-        )
+        let read = opt_u64(u.get("cache_read_input_tokens"));
+        let written = opt_u64(u.get("cache_creation_input_tokens"));
+        // `input_tokens` counts only what was neither read from nor written to the cache.
+        let input = opt_u64(u.get("input_tokens"))
+            .map(|n| n.saturating_add(read.unwrap_or(0)).saturating_add(written.unwrap_or(0)));
+        let mut usage = build_usage(input, opt_u64(u.get("output_tokens")), read)?;
+        usage.cache_write = written;
+        Some(usage)
     });
     Ok(ChatResponse { text, tool_calls, stop, raw: Some(Value::Arr(content.clone())), usage })
 }
@@ -184,8 +236,9 @@ impl Provider for Anthropic {
         let body = pjson::dumps(&build_body(req, &self.model));
         let url = format!("{}/v1/messages", self.base_url);
         let mut headers = vec![("x-api-key", self.key.as_str()), ("anthropic-version", ANTHROPIC_VERSION)];
-        if uses_fallback(&self.model) {
-            headers.push(("anthropic-beta", FALLBACK_BETA));
+        let betas = betas(&self.model);
+        if !betas.is_empty() {
+            headers.push(("anthropic-beta", &betas));
         }
         let (status, text) = http::post_curl(&url, &headers, &body, key)?;
         if !(200..300).contains(&status) {
@@ -215,6 +268,7 @@ mod tests {
             max_tokens: 4096,
             effort: None,
             thinking: true,
+            cache: false,
         }
     }
 
@@ -232,12 +286,21 @@ mod tests {
         assert_eq!(body.get("model").unwrap().as_str(), Some("claude-opus-5-5"));
         assert_eq!(body.get("system").unwrap().as_str(), Some("be brief"));
         assert_eq!(body.get("max_tokens").unwrap().as_int(), Some(4096));
-        assert_eq!(body.get("thinking").unwrap().get("type").unwrap().as_str(), Some("enabled"));
+        let thinking = body.get("thinking").unwrap();
+        assert_eq!(thinking.get("type").unwrap().as_str(), Some("adaptive"));
+        assert!(thinking.get("budget_tokens").is_none());
+        assert_eq!(thinking.get("block_binding").unwrap().get("prefix_mismatch_behavior").unwrap().as_str(), Some("drop_block"));
         let mut fast = req();
         fast.effort = Some("fast".into());
         fast.thinking = false;
-        assert!(build_body(&fast, "claude-opus-5-5").get("thinking").is_none());
-        assert_eq!(seen.header("anthropic-beta").as_deref(), Some(FALLBACK_BETA));
+        // "fast" asks for no effort, but these models think anyway and need the binding setting.
+        let fast_body = build_body(&fast, "claude-opus-5-5");
+        assert!(fast_body.get("thinking").unwrap().get("block_binding").is_some());
+        assert!(fast_body.get("output_config").is_none());
+        assert!(build_body(&fast, "claude-sonnet-5").get("thinking").is_none());
+        assert_eq!(seen.header("anthropic-beta"), Some(format!("{FALLBACK_BETA},{BINDING_BETA}")));
+        assert_eq!(betas("claude-haiku-5-5"), BINDING_BETA);
+        assert_eq!(betas("claude-haiku-4-5-20251001"), "");
         assert_eq!(body.get("fallbacks").unwrap().as_str(), Some("default"));
         assert!(build_body(&req(), "claude-haiku-5-5").get("fallbacks").is_none());
         assert!(body.get("tools").unwrap().as_arr().unwrap()[0].get("input_schema").is_some());
@@ -258,6 +321,21 @@ mod tests {
     }
 
     #[test]
+    fn cache_markers_only_when_asked() {
+        let plain = build_body(&req(), "claude-opus-5-5");
+        assert!(plain.get("cache_control").is_none());
+        assert_eq!(plain.get("system").unwrap().as_str(), Some("be brief"));
+        let mut r = req();
+        r.cache = true;
+        let b = build_body(&r, "claude-opus-5-5");
+        assert!(b.get("cache_control").is_some());
+        let system = b.get("system").unwrap().as_arr().unwrap();
+        assert_eq!(system.len(), 1);
+        assert_eq!(system[0].get("text").unwrap().as_str(), Some("be brief"));
+        assert_eq!(system[0].get("cache_control").unwrap().get("type").unwrap().as_str(), Some("ephemeral"));
+    }
+
+    #[test]
     fn api_error_never_shows_key() {
         let (url, h) = mock::serve_once(401, &format!(r#"{{"type":"error","error":{{"type":"authentication_error","message":"invalid x-api-key {KEY}"}}}}"#));
         let e = Anthropic::new(&url, "claude-opus-5-5", KEY.into()).unwrap().chat(&req()).unwrap_err();
@@ -272,14 +350,17 @@ mod tests {
         let mut small = req();
         small.max_tokens = 1024;
         small.effort = Some("xhigh".into());
-        let b = build_body(&small, "claude-opus-5-5");
-        assert!(b.get("thinking").is_none(), "thinking must be omitted when max_tokens <= 1024");
+        let b = build_body(&small, "claude-haiku-4-5-20251001");
+        assert!(b.get("thinking").is_none(), "a budget needs max_tokens > 1024");
         assert!(b.get("output_config").is_none());
+        let adaptive = build_body(&small, "claude-sonnet-5");
+        assert_eq!(adaptive.get("thinking").unwrap().get("type").unwrap().as_str(), Some("adaptive"));
+        assert_eq!(adaptive.get("output_config").unwrap().get("effort").unwrap().as_str(), Some("max"));
 
         let mut custom = req();
         custom.max_tokens = 4096;
         custom.effort = Some("bogus".into());
-        let b2 = build_body(&custom, "claude-opus-5-5");
+        let b2 = build_body(&custom, "claude-haiku-4-5-20251001");
         assert_eq!(b2.get("thinking").unwrap().get("budget_tokens").unwrap().as_int(), Some(3072));
         assert!(b2.get("output_config").is_none(), "invalid effort must not be sent verbatim");
     }
@@ -290,7 +371,11 @@ mod tests {
         let (url, h) = mock::serve_once(200, with_usage);
         let r = Anthropic::new(&url, "claude-opus-5-5", KEY.into()).unwrap().chat(&req()).unwrap();
         h.join().unwrap();
-        assert_eq!(r.usage, Some(crate::Usage { input: 120, output: 45, cached_input: Some(80) }));
+        assert_eq!(r.usage, Some(crate::Usage { input: 200, output: 45, cached_input: Some(80), cache_write: None }));
+
+        let written = r#"{"content":[],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1,"cache_read_input_tokens":80,"cache_creation_input_tokens":500}}"#;
+        let u = parse_reply(&pjson::parse(written).unwrap()).unwrap().usage.unwrap();
+        assert_eq!((u.input, u.cached_input, u.cache_write), (583, Some(80), Some(500)));
 
         let without_usage = r#"{"id":"msg_2","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn"}"#;
         let (url, h) = mock::serve_once(200, without_usage);
