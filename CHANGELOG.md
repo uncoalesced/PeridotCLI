@@ -2,6 +2,8 @@
 
 ## v0.1.1 (2026-12-24)
 
+- **Fixed:** a `bash` command that left a background process running could block the agent past its timeout. The tool now returns once output has been quiet for a second, or at the timeout, and says that later output is not shown.
+- **Changed:** `bash` now kills a command that prints nothing for 300 seconds, even if `timeout_s` is longer. Output redirected to a file counts as none. The model can set `idle_timeout_s`; 0 turns it off.
 - **Security (Agent Wire):** the private-address guard now runs on every redirect. Before, `curl` followed redirects on its own, so a web page could send `wire_read`, `wire_feed`, `wire_search` or `wire_cite` to loopback, a local network or a cloud metadata address. Affects v0.1.0 with `[wire] enabled = true`.
 - **Security (Agent Wire):** three URL forms no longer slip past the same guard: a private address with a query or fragment but no path (`http://127.0.0.1?x`), curl's `{}` and `[]` patterns in the host, and percent-encoded Unicode digits or dots that curl turns into a private address.
 - **Security (Agent Wire):** the guard now also checks what a hostname resolves to, on the first URL and on every redirect. Before, a public name whose DNS record pointed at loopback, a local network or a cloud metadata address was let through. If any address is private the request is refused, and `curl` may connect only to the addresses that were checked. Affects v0.1.0 with `[wire] enabled = true`.
