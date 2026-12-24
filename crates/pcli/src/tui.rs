@@ -2198,12 +2198,13 @@ fn format_context_report(
     history: &[Message],
     usage_tracker: &UsageTracker,
     max_tokens: i64,
+    prune_batch: usize,
 ) -> String {
     let last_user = history
         .iter()
         .rev()
         .find_map(|m| match m {
-            Message::User(s) | Message::UserMultimodal { text: s, .. } => Some(s.as_str()),
+            Message::User(s) | Message::UserMultimodal { text: s, .. } => Some(agent::prompts::strip_guidance(s)),
             _ => None,
         })
         .unwrap_or("");
@@ -2242,8 +2243,9 @@ fn format_context_report(
         max_tokens,
         effort: None,
         thinking: false,
+        cache: false,
     };
-    let (pruned_req, prune_stats) = agent::prune_request_for_model_with_stats(&dummy_req);
+    let (pruned_req, prune_stats) = agent::prune_request_batched(&dummy_req, prune_batch);
     let pruned_history_bytes = export_history_json(&pruned_req.messages).len();
     let cap_notices = agent::context_cap_notices(heart, docs, profile, discovered_skills, skills_cat, is_local);
     let split = safe_compact_split(history, 2);
@@ -2364,7 +2366,10 @@ fn format_context_report(
         history.len()
     ));
     if let Some(u) = usage_tracker.last_turn {
-        let cached = u.cached_input.map(|c| format!(", cached={c}")).unwrap_or_default();
+        let mut cached = u.cached_input.map(|c| format!(", cached={c}")).unwrap_or_default();
+        if let Some(c) = u.cache_write {
+            cached.push_str(&format!(", cache_write={c}"));
+        }
         lines.push(format!(
             "  exact usage (last turn): input={}, output={}{} | session totals: input={}, output={}, cached={}",
             u.input,
@@ -2434,8 +2439,8 @@ struct UsageTracker {
 }
 
 impl UsageTracker {
-    fn record(&mut self, input: u64, output: u64, cached_input: Option<u64>) {
-        self.last_turn = Some(llm::Usage { input, output, cached_input });
+    fn record(&mut self, input: u64, output: u64, cached_input: Option<u64>, cache_write: Option<u64>) {
+        self.last_turn = Some(llm::Usage { input, output, cached_input, cache_write });
         self.total_input = self.total_input.saturating_add(input);
         self.total_output = self.total_output.saturating_add(output);
         self.total_cached = self.total_cached.saturating_add(cached_input.unwrap_or(0));
@@ -2456,6 +2461,7 @@ struct TurnCtx<'a> {
     discovered_skills: &'a [agent::skills::SkillMeta],
     heart: &'a str,
     mind_snap: &'a str,
+    reuse_map: &'a str,
     docs: &'a str,
     profile: &'a str,
     perm: tools::PermissionMode,
@@ -2645,7 +2651,7 @@ fn execute_agent_turn_with_images(
     tool_list.extend(crate::mcp_tool_specs(tc.mcp_manager));
 
     let hist_before = history.len();
-    let prompt_msg = if images.is_empty() {
+    let mut prompt_msg = if images.is_empty() {
         Message::User(prompt_text.to_string())
     } else {
         Message::UserMultimodal {
@@ -2669,11 +2675,6 @@ fn execute_agent_turn_with_images(
         Some("review") => agent::ponytail::PonytailView::Review,
         Some("audit") => agent::ponytail::PonytailView::Audit,
         _ => agent::ponytail::PonytailView::Active,
-    };
-    let reuse_map = if matches!(ponytail_level, agent::ponytail::PonytailLevel::Off) {
-        String::new()
-    } else {
-        agent::ponytail::format_reuse_map(tc.canon_root, 2000)
     };
     let hw_profile = crate::hardware::load_cached_hardware();
     let hw_env = hw_profile.as_ref().map(crate::hardware::format_prompt_envelope);
@@ -2704,9 +2705,17 @@ fn execute_agent_turn_with_images(
         &skills_cat,
         ponytail_level,
         ponytail_view,
-        &reuse_map,
+        tc.reuse_map,
         hw_ctx.as_ref(),
     );
+
+    if let Message::User(t) | Message::UserMultimodal { text: t, .. } = &mut prompt_msg {
+        t.push_str(&assembled.guidance);
+    }
+    if let Some(last) = history.last_mut() {
+        *last = prompt_msg.clone();
+    }
+    let cache = on_cfg(tc.cfg, "cache.enabled");
 
     let req = llm::ChatRequest {
         system: assembled.full_text,
@@ -2715,6 +2724,7 @@ fn execute_agent_turn_with_images(
         max_tokens: tc.opts.max_tokens,
         effort: Some(tc.effort.to_string()),
         thinking: tc.thinking_on,
+        cache,
     };
 
     let mut prompt_persisted = false;
@@ -2775,8 +2785,8 @@ fn execute_agent_turn_with_images(
                 term_safe(reason)
             );
         }
-        agent::Event::Usage { input, output, cached_input, .. } => {
-            usage_tracker.record(*input, *output, *cached_input);
+        agent::Event::Usage { input, output, cached_input, cache_write, .. } => {
+            usage_tracker.record(*input, *output, *cached_input, *cache_write);
         }
         agent::Event::Verify { state, checks } => {
             let passed = checks
@@ -2815,6 +2825,7 @@ fn execute_agent_turn_with_images(
         interactive_verify_approve: true,
         trace: trace_rec,
         trace_meta,
+        prune_batch: agent::prune_batch(is_local, &runtime.kind, cache),
     };
     match agent::run_with_options(provider.as_ref(), &ctx, req, tc.opts.max_turns, &run_opts, &mut on_event, &mut save) {
         Ok(reply) => {
@@ -3010,6 +3021,9 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
         .map(|s| s.id.clone())
         .unwrap_or_else(agent::session::mint_id);
 
+    // Built once: a file added mid-session must not change the system prompt.
+    let reuse_map = agent::ponytail::format_reuse_map(&canon_root, 2000);
+
     let mut blink_star = false;
     let mut paste_store = PasteStore::new();
     loop {
@@ -3194,6 +3208,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         &history,
                         &usage_tracker,
                         opts.max_tokens,
+                        agent::prune_batch(is_local, &runtime.kind, on_cfg(&cfg, "cache.enabled")),
                     );
                     println!("{}{}{}", p.text, term_safe(&report), p.reset);
                 }
@@ -3219,6 +3234,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                                     max_tokens: 1024,
                                     effort: Some("fast".into()),
                                     thinking: false,
+                                    cache: false,
                                 };
                                 let mut on_fb = |from: &str, to: &str, reason: &str| {
                                     eprintln!(
@@ -3289,6 +3305,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                             max_tokens: 1024,
                             effort: Some("fast".into()),
                             thinking: false,
+                            cache: false,
                         };
                         match provider.chat(&req) {
                             Ok(resp) => println!("\n{}{}{}\n", p.text, term_safe(&resp.text), p.reset),
@@ -3757,6 +3774,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         discovered_skills: &discovered_skills,
                         heart: &heart,
                         mind_snap: &mind_snap,
+                        reuse_map: &reuse_map,
                         docs: &docs,
                         profile: &profile,
                         perm,
@@ -3786,6 +3804,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         discovered_skills: &discovered_skills,
                         heart: &heart,
                         mind_snap: &mind_snap,
+                        reuse_map: &reuse_map,
                         docs: &docs,
                         profile: &profile,
                         perm,
@@ -3816,6 +3835,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         discovered_skills: &discovered_skills,
                         heart: &heart,
                         mind_snap: &mind_snap,
+                        reuse_map: &reuse_map,
                         docs: &docs,
                         profile: &profile,
                         perm,
@@ -3848,6 +3868,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         discovered_skills: &discovered_skills,
                         heart: &heart,
                         mind_snap: &mind_snap,
+                        reuse_map: &reuse_map,
                         docs: &docs,
                         profile: &profile,
                         perm,
@@ -3997,6 +4018,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
             discovered_skills: &discovered_skills,
             heart: &heart,
             mind_snap: &mind_snap,
+            reuse_map: &reuse_map,
             docs: &docs,
             profile: &profile,
             perm,
@@ -4234,7 +4256,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let mut tracker = UsageTracker::default();
-        tracker.record(512, 64, Some(128));
+        tracker.record(512, 64, Some(128), None);
         let rep = format_context_report(
             None,
             None,
@@ -4251,6 +4273,7 @@ mod tests {
             &[Message::User("hi".into())],
             &tracker,
             4096,
+            1,
         );
         assert!(rep.contains("est. (bytes/3.8)"), "{rep}");
         assert!(rep.contains("tools_schema"), "{rep}");
