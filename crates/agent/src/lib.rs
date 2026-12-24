@@ -12,7 +12,7 @@ pub enum Event {
     ToolCall { name: String, args: String },
     ToolResult { name: String, ok: bool, content: String },
     Fallback { from: String, to: String, reason: String },
-    Usage { turn: usize, input: u64, output: u64, cached_input: Option<u64> },
+    Usage { turn: usize, input: u64, output: u64, cached_input: Option<u64>, cache_write: Option<u64> },
     Verify { state: String, checks: Vec<verify::VerifyCheckResult> },
     Final(String),
 }
@@ -236,6 +236,22 @@ pub struct PruneStats {
 /// Keep only recent tool outputs full-length in active model context while
 /// leaving caller/session transcripts untouched, returning pruning stats.
 pub fn prune_request_for_model_with_stats(req: &ChatRequest) -> (ChatRequest, PruneStats) {
+    prune_request_batched(req, 1)
+}
+
+/// How many results to prune in one step. Pruning rewrites an earlier message, which loses the
+/// prompt cache from that point, so it happens in steps. Anthropic reads cached history at a
+/// tenth of the price and ties thinking to it, so there it does not happen at all.
+pub fn prune_batch(is_local: bool, provider_kind: &str, cache: bool) -> usize {
+    match (is_local, provider_kind) {
+        (true, _) => 1,
+        (false, "anthropic") if cache => usize::MAX,
+        _ => 8,
+    }
+}
+
+/// Prune old tool outputs `batch` results at a time (0 counts as 1).
+pub fn prune_request_batched(req: &ChatRequest, batch: usize) -> (ChatRequest, PruneStats) {
     let total_results: usize = req
         .messages
         .iter()
@@ -244,7 +260,9 @@ pub fn prune_request_for_model_with_stats(req: &ChatRequest) -> (ChatRequest, Pr
             _ => 0,
         })
         .sum();
-    if total_results <= KEEP_RECENT_TOOL_RESULTS {
+    let batch = batch.max(1);
+    let prunable = total_results.saturating_sub(KEEP_RECENT_TOOL_RESULTS) / batch * batch;
+    if prunable == 0 {
         return (
             req.clone(),
             PruneStats {
@@ -255,7 +273,7 @@ pub fn prune_request_for_model_with_stats(req: &ChatRequest) -> (ChatRequest, Pr
             },
         );
     }
-    let mut to_prune = total_results - KEEP_RECENT_TOOL_RESULTS;
+    let mut to_prune = prunable;
     let mut out = req.clone();
     let mut pruned = 0usize;
     let mut bytes_saved = 0usize;
@@ -278,7 +296,7 @@ pub fn prune_request_for_model_with_stats(req: &ChatRequest) -> (ChatRequest, Pr
     }
     let stats = PruneStats {
         total_results,
-        kept_full: KEEP_RECENT_TOOL_RESULTS,
+        kept_full: total_results - prunable,
         pruned,
         bytes_saved,
     };
@@ -297,6 +315,8 @@ pub struct RunOptions {
     pub interactive_verify_approve: bool,
     pub trace: Option<std::rc::Rc<trace::TraceRecorder>>,
     pub trace_meta: Option<trace::TraceMeta>,
+    /// Tool results pruned per step; see `prune_batch`. 0 means 1.
+    pub prune_batch: usize,
 }
 
 /// Run the loop on `req` (history and new prompt already in `req.messages`).
@@ -335,7 +355,7 @@ pub fn run_with_options(
     for turn_idx in 0..max_turns {
         let turn_num = turn_idx + 1;
         let turn_started = std::time::Instant::now();
-        let pruned = prune_request_for_model(&req);
+        let pruned = prune_request_batched(&req, opts.prune_batch).0;
         let ctx_sha = opts.trace.as_ref().map(|tr| {
             let sha = trace::compute_context_sha256(&pruned);
             tr.record_turn_start(t_meta, turn_num, &sha);
@@ -371,6 +391,7 @@ pub fn run_with_options(
                 input: u.input,
                 output: u.output,
                 cached_input: u.cached_input,
+                cache_write: u.cache_write,
             });
         }
         let (calls, text, stop) = (resp.tool_calls.clone(), resp.text.clone(), resp.stop.clone());
@@ -612,6 +633,7 @@ mod tests {
             max_tokens: 1000,
             effort: None,
             thinking: true,
+            cache: false,
         }
     }
 
@@ -777,6 +799,36 @@ mod tests {
     }
 
     #[test]
+    fn pruning_in_steps_keeps_earlier_messages_unchanged_between_steps() {
+        let with = |n: usize| {
+            let mut r = req("go", false);
+            for i in 0..n {
+                r.messages.push(Message::ToolResults(vec![ToolResult {
+                    id: format!("c{i}"),
+                    name: "read".into(),
+                    content: format!("{i:02}:").repeat(200),
+                    is_error: false,
+                }]));
+            }
+            r
+        };
+        let pruned = |n: usize, batch| prune_request_batched(&with(n), batch);
+        for n in 0..12 {
+            assert_eq!(pruned(n, 8).1.pruned, 0, "{n} results");
+        }
+        let step = pruned(12, 8).0.messages;
+        for n in 12..20 {
+            let (req, stats) = pruned(n, 8);
+            assert_eq!((stats.pruned, stats.kept_full), (8, n - 8));
+            assert_eq!(req.messages[..step.len()], step[..], "{n} results");
+        }
+        assert_eq!(pruned(20, 8).1.pruned, 16);
+        assert_eq!(pruned(200, usize::MAX).1.pruned, 0);
+        assert_eq!((prune_batch(true, "anthropic", true), prune_batch(false, "anthropic", true)), (1, usize::MAX));
+        assert_eq!((prune_batch(false, "anthropic", false), prune_batch(false, "openai", true)), (8, 8));
+    }
+
+    #[test]
     fn emits_per_turn_usage_events() {
         let d = workspace("agent-usage");
         std::fs::write(d.join("a.txt"), "hi").unwrap();
@@ -788,14 +840,14 @@ mod tests {
                     tool_calls: vec![ToolCall { id: "1".into(), name: "read".into(), args: pjson::parse(r#"{"path":"a.txt"}"#).unwrap() }],
                     stop: Stop::ToolUse,
                     raw: None,
-                    usage: Some(llm::Usage { input: 100, output: 12, cached_input: Some(40) }),
+                    usage: Some(llm::Usage { input: 100, output: 12, cached_input: Some(40), cache_write: None }),
                 },
                 ChatResponse {
                     text: "done".into(),
                     tool_calls: vec![],
                     stop: Stop::End,
                     raw: None,
-                    usage: Some(llm::Usage { input: 240, output: 18, cached_input: None }),
+                    usage: Some(llm::Usage { input: 240, output: 18, cached_input: None, cache_write: None }),
                 },
             ]),
             seen: RefCell::new(vec![]),
@@ -805,11 +857,11 @@ mod tests {
         assert_eq!(out, "done");
         assert_eq!(
             events[0],
-            Event::Usage { turn: 1, input: 100, output: 12, cached_input: Some(40) }
+            Event::Usage { turn: 1, input: 100, output: 12, cached_input: Some(40), cache_write: None }
         );
         assert_eq!(
             events[3],
-            Event::Usage { turn: 2, input: 240, output: 18, cached_input: None }
+            Event::Usage { turn: 2, input: 240, output: 18, cached_input: None, cache_write: None }
         );
     }
 
@@ -1105,6 +1157,7 @@ mod tests {
                         input: 150,
                         output: 40,
                         cached_input: Some(25),
+                        cache_write: None,
                     }),
                 },
                 ChatResponse {
@@ -1116,6 +1169,7 @@ mod tests {
                         input: 320,
                         output: 10,
                         cached_input: None,
+                        cache_write: None,
                     }),
                 },
             ]),
@@ -1127,6 +1181,7 @@ mod tests {
             interactive_verify_approve: false,
             trace: Some(std::rc::Rc::clone(&rec)),
             trace_meta: Some(meta.clone()),
+            prune_batch: 0,
         };
         let out = run_with_options(&p, &ctx, req("run trace", true), 4, &opts, &mut |_| {}, &mut |_| {}).unwrap();
         assert_eq!(out, "all done");
