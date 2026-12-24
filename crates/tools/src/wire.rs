@@ -223,6 +223,10 @@ pub fn check_wire_url(raw_url: &str, allow_private: bool) -> Result<(), String> 
     if host.is_empty() {
         return Err(format!("wire: empty host in '{u}'"));
     }
+    // curl rewrites other characters (fullwidth digits, `{}`) and may end up at a private address.
+    if !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':')) {
+        return Err(format!("wire: unsafe characters in host of '{u}'"));
+    }
     if !allow_private {
         if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host == "metadata.google.internal" {
             return Err(format!("wire: blocked private/local host '{host}'"));
@@ -1184,6 +1188,12 @@ mod tests {
         // No path: the query or fragment must not hide the host
         assert!(check_wire_url("http://127.0.0.1?x", false).is_err());
         assert!(check_wire_url("http://127.0.0.1#x", false).is_err());
+        // Hosts curl would rewrite: fullwidth digits, ideographic full stop, globs
+        assert!(check_wire_url("http://%EF%BC%91%EF%BC%92%EF%BC%97.0.0.1/", false).is_err());
+        assert!(check_wire_url("http://127%E3%80%820.0.1/", false).is_err());
+        assert!(check_wire_url("http://{127.0.0.1}/", false).is_err());
+        assert!(check_wire_url("http://xn--caf-dma.example:8080/", false).is_ok());
+        assert!(check_wire_url("http://[2606:4700::1111]/", false).is_ok());
         // IPv6 loopback / mapped
         assert!(check_wire_url("http://[::1]/", false).is_err());
         assert!(check_wire_url("http://[::ffff:127.0.0.1]/", false).is_err());
