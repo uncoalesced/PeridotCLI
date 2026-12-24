@@ -334,6 +334,7 @@ pub fn build_local_model_handler(
             max_tokens: 2048,
             effort: Some("fast".into()),
             thinking: false,
+            cache: false,
         };
         let resp = provider.chat(&req).map_err(|e| e.to_string())?;
         Ok(resp.text)
@@ -494,6 +495,7 @@ pub fn build_delegate_handler(
             max_tokens: if is_fast_role { 2048 } else { 4096 },
             effort: Some(if is_fast_role { "fast" } else { "medium" }.into()),
             thinking: false,
+            cache: false,
         };
 
         let mut notify = |from: &str, to: &str, reason: &str| {
@@ -712,6 +714,7 @@ mod tests {
             max_tokens: 256,
             effort: Some("fast".into()),
             thinking: false,
+            cache: false,
         };
         assert!(compact_with_summarizer_role(&cfg, &ws, false, &holder, &req, &mut |_, _, _| {}).is_none());
 

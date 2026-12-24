@@ -2,6 +2,13 @@
 
 ## v0.1.1 (2026-12-24)
 
+- **Prompt caching:** Anthropic requests now ask for caching, so a long session re-reads its history at a fraction of the price. Turn it off with `enabled = false` under `[cache]`.
+- Task guidance now travels with each prompt instead of in the system prompt, and the reuse map is built once per session, so the cached part stays the same between prompts.
+- Old tool outputs are pruned 8 at a time on cloud providers, one at a time on local models as before, and not at all on Anthropic with caching on. Long Anthropic sessions hold more context until `/compact`. Claude 4.5 and older have a smaller context window and are still pruned 8 at a time.
+- **Fixed:** `/compact` keeps the history and shows an error when the summary comes back empty or cut off. Before, that summary replaced the conversation.
+- **Usage:** `input` now means every prompt token on every provider. On Anthropic it used to leave out cached tokens. `cache_write` is new.
+- **Anthropic thinking:** Claude 4.6 and later now get `thinking: {type: "adaptive"}`. Peridot sent a token budget, which Claude 4.7 and later reject. Claude 4.5 and older no longer get an effort level, which most of them reject, and `fast` now asks newer models for low effort instead of leaving them at their default.
+- On models that tie thinking to the earlier conversation (5.5 and later), Peridot asks the API to drop blocks that no longer match instead of failing the request after `/compact`, a resume or tool-output pruning.
 - **Fixed:** a `bash` command that left a background process running could block the agent past its timeout. The tool now returns once output has been quiet for a second, or at the timeout, and says that later output is not shown.
 - **Changed:** `bash` now kills a command that prints nothing for 300 seconds, even if `timeout_s` is longer. Output redirected to a file counts as none. The model can set `idle_timeout_s`; 0 turns it off.
 - **Security (Agent Wire):** the private-address guard now runs on every redirect. Before, `curl` followed redirects on its own, so a web page could send `wire_read`, `wire_feed`, `wire_search` or `wire_cite` to loopback, a local network or a cloud metadata address. Affects v0.1.0 with `[wire] enabled = true`.

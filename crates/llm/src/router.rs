@@ -283,6 +283,7 @@ mod tests {
             max_tokens: 1024,
             effort: None,
             thinking: false,
+            cache: false,
         }
     }
 

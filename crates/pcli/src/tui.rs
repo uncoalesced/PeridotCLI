@@ -1900,11 +1900,17 @@ pub fn safe_compact_split(history: &[Message], keep_tail: usize) -> usize {
 }
 
 /// Compact `history` at `split` while preserving strict User -> Assistant alternation.
-pub fn apply_compaction(history: &mut Vec<Message>, split: usize, summary: &str) {
+/// An empty or cut-off summary is refused and `history` stays as it was.
+pub fn apply_compaction(history: &mut Vec<Message>, split: usize, summary: &llm::ChatResponse) -> Result<(), String> {
+    let text = summary.text.trim();
+    if text.is_empty() || summary.stop == llm::Stop::MaxTokens {
+        let why = if text.is_empty() { "empty" } else { "cut off" };
+        return Err(format!("the summary came back {why}; history kept"));
+    }
     let tail = history.split_off(split);
     let needs_ack = tail.first().map(is_user_msg).unwrap_or(false);
     history.clear();
-    history.push(Message::User(format!("[Compacted session summary]\n{summary}")));
+    history.push(Message::User(format!("[Compacted session summary]\n{text}")));
     if needs_ack {
         history.push(Message::Assistant {
             text: "Understood. Continuing from the compacted summary.".into(),
@@ -1913,6 +1919,7 @@ pub fn apply_compaction(history: &mut Vec<Message>, split: usize, summary: &str)
         });
     }
     history.extend(tail);
+    Ok(())
 }
 
 /// Extract `<skill_name>` if `path` (resolved against `root` when relative) points to `.../skills/<skill_name>/SKILL.md`.
@@ -2198,12 +2205,13 @@ fn format_context_report(
     history: &[Message],
     usage_tracker: &UsageTracker,
     max_tokens: i64,
+    prune_batch: usize,
 ) -> String {
     let last_user = history
         .iter()
         .rev()
         .find_map(|m| match m {
-            Message::User(s) | Message::UserMultimodal { text: s, .. } => Some(s.as_str()),
+            Message::User(s) | Message::UserMultimodal { text: s, .. } => Some(agent::prompts::strip_guidance(s)),
             _ => None,
         })
         .unwrap_or("");
@@ -2242,8 +2250,9 @@ fn format_context_report(
         max_tokens,
         effort: None,
         thinking: false,
+        cache: false,
     };
-    let (pruned_req, prune_stats) = agent::prune_request_for_model_with_stats(&dummy_req);
+    let (pruned_req, prune_stats) = agent::prune_request_batched(&dummy_req, prune_batch);
     let pruned_history_bytes = export_history_json(&pruned_req.messages).len();
     let cap_notices = agent::context_cap_notices(heart, docs, profile, discovered_skills, skills_cat, is_local);
     let split = safe_compact_split(history, 2);
@@ -2364,7 +2373,10 @@ fn format_context_report(
         history.len()
     ));
     if let Some(u) = usage_tracker.last_turn {
-        let cached = u.cached_input.map(|c| format!(", cached={c}")).unwrap_or_default();
+        let mut cached = u.cached_input.map(|c| format!(", cached={c}")).unwrap_or_default();
+        if let Some(c) = u.cache_write {
+            cached.push_str(&format!(", cache_write={c}"));
+        }
         lines.push(format!(
             "  exact usage (last turn): input={}, output={}{} | session totals: input={}, output={}, cached={}",
             u.input,
@@ -2434,8 +2446,8 @@ struct UsageTracker {
 }
 
 impl UsageTracker {
-    fn record(&mut self, input: u64, output: u64, cached_input: Option<u64>) {
-        self.last_turn = Some(llm::Usage { input, output, cached_input });
+    fn record(&mut self, input: u64, output: u64, cached_input: Option<u64>, cache_write: Option<u64>) {
+        self.last_turn = Some(llm::Usage { input, output, cached_input, cache_write });
         self.total_input = self.total_input.saturating_add(input);
         self.total_output = self.total_output.saturating_add(output);
         self.total_cached = self.total_cached.saturating_add(cached_input.unwrap_or(0));
@@ -2456,6 +2468,7 @@ struct TurnCtx<'a> {
     discovered_skills: &'a [agent::skills::SkillMeta],
     heart: &'a str,
     mind_snap: &'a str,
+    reuse_map: &'a str,
     docs: &'a str,
     profile: &'a str,
     perm: tools::PermissionMode,
@@ -2645,7 +2658,7 @@ fn execute_agent_turn_with_images(
     tool_list.extend(crate::mcp_tool_specs(tc.mcp_manager));
 
     let hist_before = history.len();
-    let prompt_msg = if images.is_empty() {
+    let mut prompt_msg = if images.is_empty() {
         Message::User(prompt_text.to_string())
     } else {
         Message::UserMultimodal {
@@ -2669,11 +2682,6 @@ fn execute_agent_turn_with_images(
         Some("review") => agent::ponytail::PonytailView::Review,
         Some("audit") => agent::ponytail::PonytailView::Audit,
         _ => agent::ponytail::PonytailView::Active,
-    };
-    let reuse_map = if matches!(ponytail_level, agent::ponytail::PonytailLevel::Off) {
-        String::new()
-    } else {
-        agent::ponytail::format_reuse_map(tc.canon_root, 2000)
     };
     let hw_profile = crate::hardware::load_cached_hardware();
     let hw_env = hw_profile.as_ref().map(crate::hardware::format_prompt_envelope);
@@ -2704,9 +2712,17 @@ fn execute_agent_turn_with_images(
         &skills_cat,
         ponytail_level,
         ponytail_view,
-        &reuse_map,
+        tc.reuse_map,
         hw_ctx.as_ref(),
     );
+
+    if let Message::User(t) | Message::UserMultimodal { text: t, .. } = &mut prompt_msg {
+        t.push_str(&assembled.guidance);
+    }
+    if let Some(last) = history.last_mut() {
+        *last = prompt_msg.clone();
+    }
+    let cache = on_cfg(tc.cfg, "cache.enabled");
 
     let req = llm::ChatRequest {
         system: assembled.full_text,
@@ -2715,6 +2731,7 @@ fn execute_agent_turn_with_images(
         max_tokens: tc.opts.max_tokens,
         effort: Some(tc.effort.to_string()),
         thinking: tc.thinking_on,
+        cache,
     };
 
     let mut prompt_persisted = false;
@@ -2775,8 +2792,8 @@ fn execute_agent_turn_with_images(
                 term_safe(reason)
             );
         }
-        agent::Event::Usage { input, output, cached_input, .. } => {
-            usage_tracker.record(*input, *output, *cached_input);
+        agent::Event::Usage { input, output, cached_input, cache_write, .. } => {
+            usage_tracker.record(*input, *output, *cached_input, *cache_write);
         }
         agent::Event::Verify { state, checks } => {
             let passed = checks
@@ -2815,6 +2832,7 @@ fn execute_agent_turn_with_images(
         interactive_verify_approve: true,
         trace: trace_rec,
         trace_meta,
+        prune_batch: agent::prune_batch(is_local, &runtime.kind, runtime.model.as_deref().unwrap_or(""), cache),
     };
     match agent::run_with_options(provider.as_ref(), &ctx, req, tc.opts.max_turns, &run_opts, &mut on_event, &mut save) {
         Ok(reply) => {
@@ -3010,6 +3028,9 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
         .map(|s| s.id.clone())
         .unwrap_or_else(agent::session::mint_id);
 
+    // Built once: a file added mid-session must not change the system prompt.
+    let reuse_map = agent::ponytail::format_reuse_map(&canon_root, 2000);
+
     let mut blink_star = false;
     let mut paste_store = PasteStore::new();
     loop {
@@ -3194,6 +3215,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         &history,
                         &usage_tracker,
                         opts.max_tokens,
+                        agent::prune_batch(is_local, &runtime.kind, runtime.model.as_deref().unwrap_or(""), on_cfg(&cfg, "cache.enabled")),
                     );
                     println!("{}{}{}", p.text, term_safe(&report), p.reset);
                 }
@@ -3216,9 +3238,10 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                                     system: "Summarize the conversation below concisely for continuing work. Preserve file paths, decisions, and open tasks.".into(),
                                     messages: vec![Message::User(older)],
                                     tools: Vec::new(),
-                                    max_tokens: 1024,
+                                    max_tokens: 4096,
                                     effort: Some("fast".into()),
                                     thinking: false,
+                                    cache: false,
                                 };
                                 let mut on_fb = |from: &str, to: &str, reason: &str| {
                                     eprintln!(
@@ -3240,9 +3263,8 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                                     &req,
                                     &mut on_fb,
                                 ) {
-                                    match res {
-                                        Ok((resp, used)) => {
-                                            apply_compaction(&mut history, split, &resp.text);
+                                    match res.and_then(|(resp, used)| apply_compaction(&mut history, split, &resp).map(|()| used)) {
+                                        Ok(used) => {
                                             session = None;
                                             println!(
                                                 "{}[compact]{} compressed earlier turns via {} (kept {} messages)",
@@ -3255,13 +3277,13 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                                         Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
                                     }
                                 } else if let Some(ref provider) = runtime.provider {
-                                    match provider.chat(&req) {
-                                        Ok(resp) => {
-                                            apply_compaction(&mut history, split, &resp.text);
+                                    let done = provider.chat(&req).map_err(|e| e.to_string()).and_then(|resp| apply_compaction(&mut history, split, &resp));
+                                    match done {
+                                        Ok(()) => {
                                             session = None;
                                             println!("{}[compact]{} compressed earlier turns (kept {} messages)", p.accent, p.reset, history.len());
                                         }
-                                        Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e.to_string())),
+                                        Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
                                     }
                                 }
                             }
@@ -3289,6 +3311,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                             max_tokens: 1024,
                             effort: Some("fast".into()),
                             thinking: false,
+                            cache: false,
                         };
                         match provider.chat(&req) {
                             Ok(resp) => println!("\n{}{}{}\n", p.text, term_safe(&resp.text), p.reset),
@@ -3757,6 +3780,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         discovered_skills: &discovered_skills,
                         heart: &heart,
                         mind_snap: &mind_snap,
+                        reuse_map: &reuse_map,
                         docs: &docs,
                         profile: &profile,
                         perm,
@@ -3786,6 +3810,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         discovered_skills: &discovered_skills,
                         heart: &heart,
                         mind_snap: &mind_snap,
+                        reuse_map: &reuse_map,
                         docs: &docs,
                         profile: &profile,
                         perm,
@@ -3816,6 +3841,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         discovered_skills: &discovered_skills,
                         heart: &heart,
                         mind_snap: &mind_snap,
+                        reuse_map: &reuse_map,
                         docs: &docs,
                         profile: &profile,
                         perm,
@@ -3848,6 +3874,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         discovered_skills: &discovered_skills,
                         heart: &heart,
                         mind_snap: &mind_snap,
+                        reuse_map: &reuse_map,
                         docs: &docs,
                         profile: &profile,
                         perm,
@@ -3997,6 +4024,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
             discovered_skills: &discovered_skills,
             heart: &heart,
             mind_snap: &mind_snap,
+            reuse_map: &reuse_map,
             docs: &docs,
             profile: &profile,
             perm,
@@ -4182,7 +4210,12 @@ mod tests {
         ];
         let split = safe_compact_split(&c, 2);
         assert_eq!(split, 2);
-        apply_compaction(&mut c, split, "summary of first turn");
+        let reply = |text: &str, stop| llm::ChatResponse { text: text.into(), tool_calls: vec![], stop, raw: None, usage: None };
+        let before = c.clone();
+        assert!(apply_compaction(&mut c, split, &reply(" \n", llm::Stop::End)).is_err());
+        assert!(apply_compaction(&mut c, split, &reply("half a summ", llm::Stop::MaxTokens)).is_err());
+        assert_eq!(c, before, "a bad summary must not replace the history");
+        apply_compaction(&mut c, split, &reply("summary of first turn", llm::Stop::End)).unwrap();
         assert!(matches!(&c[0], Message::User(s) if s.contains("summary of first turn")));
         assert!(matches!(&c[1], Message::Assistant { .. }), "compaction must insert Assistant ack before User tail");
         assert!(matches!(&c[2], Message::User(s) if s == "second question"));
@@ -4234,7 +4267,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let mut tracker = UsageTracker::default();
-        tracker.record(512, 64, Some(128));
+        tracker.record(512, 64, Some(128), None);
         let rep = format_context_report(
             None,
             None,
@@ -4251,6 +4284,7 @@ mod tests {
             &[Message::User("hi".into())],
             &tracker,
             4096,
+            1,
         );
         assert!(rep.contains("est. (bytes/3.8)"), "{rep}");
         assert!(rep.contains("tools_schema"), "{rep}");

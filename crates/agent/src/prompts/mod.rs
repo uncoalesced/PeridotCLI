@@ -61,11 +61,24 @@ pub struct HardwarePromptCtx<'a> {
 pub struct AssembledPrompt {
     pub sections: Vec<(&'static str, String)>,
     pub full_text: String,
+    /// Scenario guidance for this prompt. It goes in the user message, never in the system
+    /// prompt, so the system prompt stays the same from one prompt to the next.
+    pub guidance: String,
     pub provider_family: ProviderFamily,
     pub dedup_applied: bool,
     pub runtime: RuntimeProfile,
     pub matched_scenarios: Vec<&'static str>,
     pub elapsed_us: u64,
+}
+
+const GUIDANCE_OPEN: &str = "\n\n<task_guidance>\n";
+
+/// The user's own words in a stored prompt, without the guidance appended to it.
+pub fn strip_guidance(prompt: &str) -> &str {
+    match prompt.rfind(GUIDANCE_OPEN) {
+        Some(i) if prompt.ends_with("</task_guidance>") => &prompt[..i],
+        _ => prompt,
+    }
 }
 
 fn wrap_section(xml: bool, tag: &str, body: String) -> String {
@@ -191,16 +204,14 @@ pub fn assemble_with_ponytail_and_hw(
         ctx.allow_diffusion,
     );
     let matched_names: Vec<&'static str> = matched.iter().map(|s| s.name).collect();
+    let mut guidance = String::new();
     if !matched.is_empty() {
         let mut lines = Vec::with_capacity(matched.len() + 1);
         lines.push("# Task Guidance".to_string());
         for s in &matched {
             lines.push(format!("- [{}] {}", s.name, s.delta));
         }
-        sections.push((
-            "task_preprompt",
-            wrap_section(xml, "task_guidance", lines.join("\n")),
-        ));
+        guidance = format!("{GUIDANCE_OPEN}{}\n</task_guidance>", lines.join("\n"));
     }
 
     let ponytail_text = crate::ponytail::ruleset_for_view(ponytail_level, ponytail_view);
@@ -263,6 +274,7 @@ pub fn assemble_with_ponytail_and_hw(
     AssembledPrompt {
         sections,
         full_text,
+        guidance,
         provider_family: pp.family,
         dedup_applied: !pp.inject_safety_boundary,
         runtime: ctx.runtime,
@@ -389,6 +401,35 @@ mod tests {
         );
         assert!(ultra.full_text.contains("Local Cluster / Ultra"));
         assert!(ultra.full_text.contains("1024GB"));
+    }
+
+    #[test]
+    fn system_prompt_does_not_change_with_the_user_prompt() {
+        let build = |user_prompt| {
+            assemble(
+                &PromptContext {
+                    provider_kind: "anthropic",
+                    model: Some("claude-opus-5-5"),
+                    runtime: RuntimeProfile::Cloud,
+                    user_prompt,
+                    workspace_exts: &["rs"],
+                    tool_names: &["read"],
+                    allow_diffusion: false,
+                },
+                "",
+                "",
+                "rules",
+                "",
+                "",
+            )
+        };
+        let a = build("fix panic stack trace in rust tokio channel deadlock");
+        let b = build("review pr diff for sql injection and xss security vulnerabilities");
+        assert_eq!(a.full_text, b.full_text);
+        assert_ne!(a.guidance, b.guidance);
+        let stored = format!("fix it{}", a.guidance);
+        assert_eq!(strip_guidance(&stored), "fix it");
+        assert_eq!(strip_guidance("fix it"), "fix it");
     }
 
     #[test]

@@ -34,6 +34,7 @@ pub struct TaskUsage {
     pub input: u64,
     pub output: u64,
     pub cached_input: u64,
+    pub cache_write: u64,
 }
 
 impl TaskUsage {
@@ -41,6 +42,7 @@ impl TaskUsage {
         self.input = self.input.saturating_add(other.input);
         self.output = self.output.saturating_add(other.output);
         self.cached_input = self.cached_input.saturating_add(other.cached_input);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
     }
 
     pub fn to_json(&self) -> Value {
@@ -48,6 +50,7 @@ impl TaskUsage {
             ("input", Value::Int(self.input as i64)),
             ("output", Value::Int(self.output as i64)),
             ("cached_input", Value::Int(self.cached_input as i64)),
+            ("cache_write", Value::Int(self.cache_write as i64)),
         ])
     }
 }
@@ -418,6 +421,12 @@ pub fn parse_exec_jsonl_output(stdout: &str) -> (Option<String>, Option<String>,
                 );
                 usage.output = usage.output.saturating_add(
                     v.get("output")
+                        .and_then(|x| x.as_int())
+                        .and_then(|n| u64::try_from(n).ok())
+                        .unwrap_or(0),
+                );
+                usage.cache_write = usage.cache_write.saturating_add(
+                    v.get("cache_write")
                         .and_then(|x| x.as_int())
                         .and_then(|n| u64::try_from(n).ok())
                         .unwrap_or(0),

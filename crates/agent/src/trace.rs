@@ -81,6 +81,12 @@ fn usage_json(usage: Option<llm::Usage>) -> Value {
                     .map(|c| Value::Int(c as i64))
                     .unwrap_or(Value::Null),
             ),
+            (
+                "cache_write",
+                u.cache_write
+                    .map(|c| Value::Int(c as i64))
+                    .unwrap_or(Value::Null),
+            ),
         ]),
         None => Value::Null,
     }
@@ -520,7 +526,12 @@ pub fn format_timeline(entries: &[Value]) -> String {
                             .and_then(|x| x.as_int())
                             .map(|c| format!(" cached={c}"))
                             .unwrap_or_default();
-                        format!(" in={inp} out={out}{cached}")
+                        let written = u
+                            .get("cache_write")
+                            .and_then(|x| x.as_int())
+                            .map(|c| format!(" cache_write={c}"))
+                            .unwrap_or_default();
+                        format!(" in={inp} out={out}{cached}{written}")
                     })
                     .unwrap_or_default();
                 format!("{prov}/{model} ({dur}ms){usage_str}")
@@ -662,6 +673,7 @@ mod tests {
                 input: 120,
                 output: 15,
                 cached_input: Some(30),
+                cache_write: None,
             }),
         );
         rec.record_fallback("anthropic:a", "openai:b", "Bearer secret-tok-999");

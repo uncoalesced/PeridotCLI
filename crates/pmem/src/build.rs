@@ -148,10 +148,12 @@ pub fn dirty_communities(
     Ok(dirty_result)
 }
 
+/// `strip` cuts text the CLI appended to a stored prompt, so only the user's own words are kept.
 pub fn mine_sessions(
     root: &Path,
     mem_dir: &Path,
     sessions_dir: &Path,
+    strip: impl Fn(&str) -> &str,
 ) -> Result<(usize, Option<LedgerEntry>), String> {
     let mark_path = mem_dir.join("sessions.mark");
     let mut watermarks: BTreeMap<String, String> = BTreeMap::new();
@@ -262,7 +264,7 @@ pub fn mine_sessions(
                     .or_else(|| map.get("content").and_then(|v| v.as_str()))
                     .unwrap_or("");
 
-                let snippet: String = text.chars().take(160).collect();
+                let snippet: String = strip(text).chars().take(160).collect();
                 let snippet = snippet.replace('\n', " ");
 
                 mined_lines.push(format!("- [{}@{}] ({}): {}", file_stem, entry_id, type_val, snippet));
@@ -359,6 +361,9 @@ mod tests {
 
     #[test]
     fn test_mine_sessions_filtering_and_watermark() {
+        fn strip(t: &str) -> &str {
+            t.split("[hint]").next().unwrap_or("")
+        }
         let scratch = &tools::test_scratch_dir("pmem_build_mine");
         let _ = fs::remove_dir_all(scratch);
         fs::create_dir_all(scratch).unwrap();
@@ -375,7 +380,7 @@ mod tests {
 
         let sess1_path = sessions_dir.join("sess1.jsonl");
         let sess1_content = format!(
-            "{{\"type\":\"meta\",\"cwd\":\"{}\"}}\n{{\"type\":\"user\",\"text\":\"Hello Peridot\"}}\n{{\"type\":\"assistant\",\"text\":\"Hi there!\"}}\n",
+            "{{\"type\":\"meta\",\"cwd\":\"{}\"}}\n{{\"type\":\"user\",\"text\":\"Hello Peridot[hint]not the user\"}}\n{{\"type\":\"assistant\",\"text\":\"Hi there!\"}}\n",
             root_str
         );
         fs::write(&sess1_path, sess1_content).unwrap();
@@ -387,16 +392,17 @@ mod tests {
         );
         fs::write(&sess2_path, sess2_content).unwrap();
 
-        let (count1, entry1) = mine_sessions(&root, &mem_dir, &sessions_dir).unwrap();
+        let (count1, entry1) = mine_sessions(&root, &mem_dir, &sessions_dir, strip).unwrap();
         assert_eq!(count1, 2);
         assert!(entry1.is_some());
 
         let pmd_path = mem_dir.join("modules").join("sessions.pmd");
         let pmd_content = fs::read_to_string(&pmd_path).unwrap();
         assert!(pmd_content.contains("Hello Peridot"));
+        assert!(!pmd_content.contains("not the user"));
         assert!(!pmd_content.contains("Other project prompt"));
 
-        let (count2, entry2) = mine_sessions(&root, &mem_dir, &sessions_dir).unwrap();
+        let (count2, entry2) = mine_sessions(&root, &mem_dir, &sessions_dir, strip).unwrap();
         assert_eq!(count2, 0);
         assert!(entry2.is_none());
 
@@ -404,7 +410,7 @@ mod tests {
         use std::io::Write;
         writeln!(f, "{{\"type\":\"user\",\"text\":\"Second prompt\"}}").unwrap();
 
-        let (count3, entry3) = mine_sessions(&root, &mem_dir, &sessions_dir).unwrap();
+        let (count3, entry3) = mine_sessions(&root, &mem_dir, &sessions_dir, strip).unwrap();
         assert_eq!(count3, 1);
         assert!(entry3.is_some());
 

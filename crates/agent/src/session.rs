@@ -197,7 +197,7 @@ pub fn list(dir: &Path) -> Vec<Summary> {
                 .iter()
                 .find(|e| str_of(e, "type") == Some("user"))
                 .and_then(|e| str_of(e, "text"))
-                .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect())
+                .map(|t| crate::prompts::strip_guidance(t).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect())
                 .unwrap_or_default();
             Some(Summary { id, time, entries: entries.len(), first_prompt })
         })

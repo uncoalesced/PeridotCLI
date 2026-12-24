@@ -212,6 +212,7 @@ mod tests {
             max_tokens: 512,
             effort: None,
             thinking: true,
+            cache: false,
         }
     }
 
@@ -295,7 +296,7 @@ mod tests {
         let (url, h) = mock::serve_once(200, with_usage);
         let r = Gemini::new(&url, "gemini-4-hydrogen", KEY.into()).unwrap().chat(&req()).unwrap();
         h.join().unwrap();
-        assert_eq!(r.usage, Some(crate::Usage { input: 300, output: 60, cached_input: Some(100) }));
+        assert_eq!(r.usage, Some(crate::Usage { input: 300, output: 60, cached_input: Some(100), cache_write: None }));
 
         let without_usage = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#;
         let (url, h) = mock::serve_once(200, without_usage);

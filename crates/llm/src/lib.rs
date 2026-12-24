@@ -88,13 +88,19 @@ pub struct ChatRequest {
     pub max_tokens: i64,
     pub effort: Option<String>,
     pub thinking: bool,
+    /// Ask the provider to cache the prompt. Only Anthropic needs asking.
+    pub cache: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Usage {
+    /// Every prompt token, cached or not, on every provider.
     pub input: u64,
     pub output: u64,
+    /// The part of `input` read from the prompt cache.
     pub cached_input: Option<u64>,
+    /// The part of `input` written to the prompt cache.
+    pub cache_write: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -122,6 +128,7 @@ pub(crate) fn build_usage(
         input: input.unwrap_or(0),
         output: output.unwrap_or(0),
         cached_input,
+        cache_write: None,
     })
 }
 
@@ -429,6 +436,7 @@ mod tests {
             max_tokens: 128,
             effort: None,
             thinking: false,
+            cache: false,
         };
         let oai = pjson::dumps(&openai::build_body(&req, "gpt-6.2-astra", true));
         assert!(oai.contains("data:image/png;base64,AQID"));
