@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "peridot-agent-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "peridot-llm",
  "peridot-pjson",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "peridot-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "peridot-agent-core",
  "peridot-llm",
@@ -24,18 +24,18 @@ dependencies = [
 
 [[package]]
 name = "peridot-llm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "peridot-pjson",
 ]
 
 [[package]]
 name = "peridot-pjson"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "peridot-pmem"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "peridot-pjson",
  "peridot-tools",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "peridot-pmem-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "peridot-pjson",
  "peridot-pmem",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "peridot-tools"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "peridot-pjson",
 ]
