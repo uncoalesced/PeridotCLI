@@ -358,7 +358,7 @@ fn event_json(e: &agent::Event) -> Value {
             ("to", to.as_str().into()),
             ("reason", reason.as_str().into()),
         ]),
-        agent::Event::Usage { turn, input, output, cached_input } => {
+        agent::Event::Usage { turn, input, output, cached_input, cache_write } => {
             let mut v = obj([
                 ("type", "usage".into()),
                 ("turn", Value::Int(*turn as i64)),
@@ -367,6 +367,9 @@ fn event_json(e: &agent::Event) -> Value {
             ]);
             if let Some(c) = cached_input {
                 v.set("cached_input", Value::Int(*c as i64));
+            }
+            if let Some(c) = cache_write {
+                v.set("cache_write", Value::Int(*c as i64));
             }
             v
         }
@@ -967,16 +970,12 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
         mcp_mgr,
     );
 
-    let prompt = llm::Message::User(a.prompt.clone());
     let mut save_err: Option<String> = None;
     let mut save = |m: &llm::Message| {
         if let (Some(s), None) = (session.as_mut(), &save_err) {
             save_err = s.append(m).err();
         }
     };
-    save(&prompt);
-    let mut messages = history;
-    messages.push(prompt);
     let ws_exts_owned = collect_workspace_exts(&ctx.root);
     let ws_exts: Vec<&str> = ws_exts_owned.iter().map(String::as_str).collect();
     let tool_names: Vec<&str> = tools_list.iter().map(|t| t.name.as_str()).collect();
@@ -1025,6 +1024,11 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
         &reuse_map,
         hw_ctx.as_ref(),
     );
+    let prompt = llm::Message::User(format!("{}{}", a.prompt, assembled.guidance));
+    save(&prompt);
+    let mut messages = history;
+    messages.push(prompt);
+    let cache = cfg.get("cache.enabled").map(|v| v != "false").unwrap_or(true);
     let req = llm::ChatRequest {
         system: assembled.full_text,
         messages,
@@ -1032,6 +1036,7 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
         max_tokens: a.max_tokens,
         effort: Some(req_effort),
         thinking: req_thinking,
+        cache,
     };
     let mut on_event = |e: &agent::Event| {
         if json {
@@ -1060,6 +1065,7 @@ fn exec(argv: &[String]) -> Result<(), (bool, String)> {
         interactive_verify_approve: false,
         trace: trace_rec,
         trace_meta,
+        prune_batch: agent::prune_batch(is_local, &spec.kind, cache),
     };
     let result = agent::run_with_options(provider.as_ref(), &ctx, req, a.max_turns, &run_opts, &mut on_event, &mut save);
     if let Some(e) = &save_err {
