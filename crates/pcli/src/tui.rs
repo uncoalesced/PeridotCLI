@@ -1900,11 +1900,17 @@ pub fn safe_compact_split(history: &[Message], keep_tail: usize) -> usize {
 }
 
 /// Compact `history` at `split` while preserving strict User -> Assistant alternation.
-pub fn apply_compaction(history: &mut Vec<Message>, split: usize, summary: &str) {
+/// An empty or cut-off summary is refused and `history` stays as it was.
+pub fn apply_compaction(history: &mut Vec<Message>, split: usize, summary: &llm::ChatResponse) -> Result<(), String> {
+    let text = summary.text.trim();
+    if text.is_empty() || summary.stop == llm::Stop::MaxTokens {
+        let why = if text.is_empty() { "empty" } else { "cut off" };
+        return Err(format!("the summary came back {why}; history kept"));
+    }
     let tail = history.split_off(split);
     let needs_ack = tail.first().map(is_user_msg).unwrap_or(false);
     history.clear();
-    history.push(Message::User(format!("[Compacted session summary]\n{summary}")));
+    history.push(Message::User(format!("[Compacted session summary]\n{text}")));
     if needs_ack {
         history.push(Message::Assistant {
             text: "Understood. Continuing from the compacted summary.".into(),
@@ -1913,6 +1919,7 @@ pub fn apply_compaction(history: &mut Vec<Message>, split: usize, summary: &str)
         });
     }
     history.extend(tail);
+    Ok(())
 }
 
 /// Extract `<skill_name>` if `path` (resolved against `root` when relative) points to `.../skills/<skill_name>/SKILL.md`.
@@ -2825,7 +2832,7 @@ fn execute_agent_turn_with_images(
         interactive_verify_approve: true,
         trace: trace_rec,
         trace_meta,
-        prune_batch: agent::prune_batch(is_local, &runtime.kind, cache),
+        prune_batch: agent::prune_batch(is_local, &runtime.kind, runtime.model.as_deref().unwrap_or(""), cache),
     };
     match agent::run_with_options(provider.as_ref(), &ctx, req, tc.opts.max_turns, &run_opts, &mut on_event, &mut save) {
         Ok(reply) => {
@@ -3208,7 +3215,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                         &history,
                         &usage_tracker,
                         opts.max_tokens,
-                        agent::prune_batch(is_local, &runtime.kind, on_cfg(&cfg, "cache.enabled")),
+                        agent::prune_batch(is_local, &runtime.kind, runtime.model.as_deref().unwrap_or(""), on_cfg(&cfg, "cache.enabled")),
                     );
                     println!("{}{}{}", p.text, term_safe(&report), p.reset);
                 }
@@ -3231,7 +3238,7 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                                     system: "Summarize the conversation below concisely for continuing work. Preserve file paths, decisions, and open tasks.".into(),
                                     messages: vec![Message::User(older)],
                                     tools: Vec::new(),
-                                    max_tokens: 1024,
+                                    max_tokens: 4096,
                                     effort: Some("fast".into()),
                                     thinking: false,
                                     cache: false,
@@ -3256,9 +3263,8 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                                     &req,
                                     &mut on_fb,
                                 ) {
-                                    match res {
-                                        Ok((resp, used)) => {
-                                            apply_compaction(&mut history, split, &resp.text);
+                                    match res.and_then(|(resp, used)| apply_compaction(&mut history, split, &resp).map(|()| used)) {
+                                        Ok(used) => {
                                             session = None;
                                             println!(
                                                 "{}[compact]{} compressed earlier turns via {} (kept {} messages)",
@@ -3271,13 +3277,13 @@ pub fn run(opts: TuiOpts) -> Result<(), String> {
                                         Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
                                     }
                                 } else if let Some(ref provider) = runtime.provider {
-                                    match provider.chat(&req) {
-                                        Ok(resp) => {
-                                            apply_compaction(&mut history, split, &resp.text);
+                                    let done = provider.chat(&req).map_err(|e| e.to_string()).and_then(|resp| apply_compaction(&mut history, split, &resp));
+                                    match done {
+                                        Ok(()) => {
                                             session = None;
                                             println!("{}[compact]{} compressed earlier turns (kept {} messages)", p.accent, p.reset, history.len());
                                         }
-                                        Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e.to_string())),
+                                        Err(e) => println!("{}[error]{} {}", p.error, p.reset, term_safe(&e)),
                                     }
                                 }
                             }
@@ -4204,7 +4210,12 @@ mod tests {
         ];
         let split = safe_compact_split(&c, 2);
         assert_eq!(split, 2);
-        apply_compaction(&mut c, split, "summary of first turn");
+        let reply = |text: &str, stop| llm::ChatResponse { text: text.into(), tool_calls: vec![], stop, raw: None, usage: None };
+        let before = c.clone();
+        assert!(apply_compaction(&mut c, split, &reply(" \n", llm::Stop::End)).is_err());
+        assert!(apply_compaction(&mut c, split, &reply("half a summ", llm::Stop::MaxTokens)).is_err());
+        assert_eq!(c, before, "a bad summary must not replace the history");
+        apply_compaction(&mut c, split, &reply("summary of first turn", llm::Stop::End)).unwrap();
         assert!(matches!(&c[0], Message::User(s) if s.contains("summary of first turn")));
         assert!(matches!(&c[1], Message::Assistant { .. }), "compaction must insert Assistant ack before User tail");
         assert!(matches!(&c[2], Message::User(s) if s == "second question"));
